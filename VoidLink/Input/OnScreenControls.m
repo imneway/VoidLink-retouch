@@ -19,6 +19,8 @@
     #import <CoreMotion/CoreMotion.h>
 #endif
 #import "OnScreenButtonState.h"
+#import "OSCAnchorOverlay.h"
+#include "OSCAnchorLogic.h"
 #import "OSCProfilesManager.h"
 #import "DataManager.h"
 #import "VoidLink-Swift.h"   // CommandManager (records last legacy button press for conditional widgets)
@@ -94,8 +96,6 @@ static NSSet *validPositionButtonNames;
     // Layer names we mirror-highlighted on behalf of a pressed widget, so the release
     // path clears exactly those (and only those) even if the button was hidden meanwhile.
     NSMutableSet<NSString *> *_mirroredButtonNames;
-    NSMutableDictionary<NSString *, CAShapeLayer *> *_buttonCenterIndicators;
-    NSMutableDictionary<NSString *, CAShapeLayer *> *_buttonCenterIndicatorBases;
     // Style of the cached vibrationGenerator, so a press only reallocates the
     // generator when the style actually changed (allocating one per press stalls
     // the main thread during rapid input).
@@ -172,11 +172,6 @@ static float RS_CENTER_Y;
 static const float DEFAULT_STICK_OPACITY = 0.63;
 static const float OBSCURED_ALPHA = 0.02f; // keep interactive while visually hidden
 
-static const CGFloat BUTTON_CENTER_INDICATOR_RADIUS = 3.5f;
-static const CGFloat BUTTON_CENTER_INDICATOR_HIGHLIGHT_LINE_WIDTH = 0.0f;
-static const CGFloat BUTTON_CENTER_INDICATOR_BASE_ALPHA = 0.04f;
-static const CGFloat BUTTON_CENTER_INDICATOR_BASE_STROKE_ALPHA = 0.0f;
-static const CGFloat BUTTON_CENTER_INDICATOR_BASE_LINE_WIDTH = 1.0f;
 static NSString * const kIndicatorKeyDPadCenter = @"dpadCenter";
 static NSString * const kIndicatorKeyABXYCenter = @"abxyCenter";
 
@@ -836,6 +831,7 @@ static float L3_Y;
     // by that very first layout.
     if (_obscuredByAlpha) [self setObscuredByAlpha:YES];
     if (_suspended) [self osc_applySuspensionHiding:YES];
+    [self refreshButtonCenterIndicators];
 }
 
 // For GCExtendedGamepad controls we move start, select, L3, and R3 to the button
@@ -2087,6 +2083,7 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
             updated = true;
             touchEventCapturedByOsc = true;
         }
+        [self osc_noteAnchorTouch:touch captured:touchEventCapturedByOsc];
         if(touchEventCapturedByOsc) {
             // Record a discrete legacy-button tap as the "last activation" so conditional
             // widgets (e.g. armed by a legacy X press) can read it. Single token = single tap.
@@ -2113,6 +2110,7 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
         [_controllerSupport updateFinished:_controller];
     }
     
+    [self osc_noteAnchorHeld];
     bool oscTouched = updated || stickTouch;
     if(oscTouched){
         for (UIGestureRecognizer *gesture in _view.gestureRecognizers) {
@@ -2246,7 +2244,8 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
     if (updated) {
         [_controllerSupport updateFinished:_controller];
     }
-    
+    [self osc_noteAnchorHeld];
+
     return updated || touched;
 }
 
@@ -2693,13 +2692,8 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
         [self cancelAllActiveTouches];
     }
     [self osc_applySuspensionHiding:suspended];
-    // The obscure-mode center dots are managed separately; drop them with the
-    // art and bring them back only if obscure mode is still on.
-    if (suspended) {
-        [self setButtonCenterIndicatorsHidden:YES animated:NO];
-    } else if (_obscuredByAlpha) {
-        [self setButtonCenterIndicatorsHidden:NO animated:NO];
-    }
+    // The reference dots follow: none while suspended.
+    [self refreshButtonCenterIndicators];
 }
 
 // Hide / unhide the art. `hidden` is what osc_isLegacyLayerVisible and the
@@ -2750,139 +2744,53 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
             layer.opacity = enabled ? OBSCURED_ALPHA : 5.0f/6.0f;
         }
     }
-    if (enabled) {
-        [self ensureButtonCenterIndicators];
-        [self refreshButtonCenterIndicators];
-        [self setButtonCenterIndicatorsHidden:NO animated:YES];
-    } else {
-        [self setButtonCenterIndicatorsHidden:YES animated:YES];
-    }
     [CATransaction commit];
+    [self refreshButtonCenterIndicators];   // reference dots appear only while obscured
 }
 
-#pragma mark - Button Center Indicators
+#pragma mark - Hidden-OSC reference dots (OSCAnchorOverlay)
 
-- (void)ensureButtonCenterIndicators {
-    if (!_view || !_view.layer) {
-        return;
-    }
-    if (!_buttonCenterIndicators) {
-        _buttonCenterIndicators = [NSMutableDictionary dictionaryWithCapacity:5];
-    }
-    if (!_buttonCenterIndicatorBases) {
-        _buttonCenterIndicatorBases = [NSMutableDictionary dictionaryWithCapacity:5];
-    }
-
-    [self ensureIndicatorLayerForKey:kIndicatorKeyDPadCenter];
-    [self ensureIndicatorLayerForKey:kIndicatorKeyABXYCenter];
+// Only the stream's own instance drives the dots: the layout editor's
+// LayoutOnScreenControls is a subclass and must leave them alone.
+- (BOOL)osc_drivesAnchorDots {
+    return [self isMemberOfClass:[OnScreenControls class]] && _view != nil;
 }
 
-- (void)ensureIndicatorLayerForKey:(NSString *)key {
-    if (!key || _buttonCenterIndicators[key]) {
-        return;
-    }
-    CAShapeLayer *highlight = [self createHighlightIndicatorLayer];
-    CAShapeLayer *base = [self createBaseIndicatorLayer];
-    if (!highlight || !base) {
-        return;
-    }
-    [_view.layer addSublayer:base];
-    [_view.layer addSublayer:highlight];
-    _buttonCenterIndicators[key] = highlight;
-    _buttonCenterIndicatorBases[key] = base;
-}
-
-- (CAShapeLayer *)createHighlightIndicatorLayer {
-    CGFloat diameter = BUTTON_CENTER_INDICATOR_RADIUS * 2.0f;
-    CGRect circleRect = CGRectMake(0.0f, 0.0f, diameter, diameter);
-    CAShapeLayer *layer = [CAShapeLayer layer];
-    layer.bounds = circleRect;
-    layer.path = [UIBezierPath bezierPathWithOvalInRect:circleRect].CGPath;
-    layer.fillColor = [[UIColor colorWithWhite:1.0f alpha:0.1f] CGColor];
-    layer.strokeColor = nil;
-    layer.lineWidth = BUTTON_CENTER_INDICATOR_HIGHLIGHT_LINE_WIDTH;
-    layer.contentsScale = [UIScreen mainScreen].scale;
-    layer.hidden = YES;
-    layer.opacity = 0.0f;
-    layer.zPosition = 1001.0f;
-    layer.compositingFilter = @"softLightBlendMode";
-    return layer;
-}
-
-- (CAShapeLayer *)createBaseIndicatorLayer {
-    CGFloat diameter = BUTTON_CENTER_INDICATOR_RADIUS * 2.0f;
-    CGRect circleRect = CGRectMake(0.0f, 0.0f, diameter, diameter);
-    UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:circleRect];
-    CAShapeLayer *layer = [CAShapeLayer layer];
-    layer.bounds = circleRect;
-    layer.path = path.CGPath;
-    layer.fillColor = [[UIColor colorWithWhite:1.0f alpha:BUTTON_CENTER_INDICATOR_BASE_ALPHA] CGColor];
-    layer.strokeColor = [[UIColor colorWithWhite:0.0f alpha:BUTTON_CENTER_INDICATOR_BASE_STROKE_ALPHA] CGColor];
-    layer.lineWidth = BUTTON_CENTER_INDICATOR_BASE_LINE_WIDTH;
-    layer.contentsScale = [UIScreen mainScreen].scale;
-    layer.hidden = YES;
-    layer.opacity = 0.0f;
-    layer.zPosition = 1000.0f;
-    return layer;
-}
-
+// Hands the d-pad / ABXY centres and the hidden / suspended state to the
+// reference dots. Called after every layout pass and presentation change.
 - (void)refreshButtonCenterIndicators {
-    if (!_buttonCenterIndicators.count) {
-        return;
+    if (![self osc_drivesAnchorDots]) return;
+    unsigned have = 0;
+    CGPoint dpad = CGPointZero, abxy = CGPointZero;
+    if ([self shouldDisplayIndicatorForKey:kIndicatorKeyDPadCenter]) {
+        dpad = [self dPadIndicatorPosition];
+        if (!isnan(dpad.x) && !isnan(dpad.y)) have |= 1;
     }
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-
-    [self updateIndicatorForKey:kIndicatorKeyDPadCenter withLayer:self._dPadBackground ?: self._upButton];
-    [self updateIndicatorForKey:kIndicatorKeyABXYCenter withLayer:self._aButton];
-
-    [CATransaction commit];
-
-    if (_obscuredByAlpha) {
-        [self setButtonCenterIndicatorsHidden:NO animated:NO];
-    } else {
-        [self setButtonCenterIndicatorsHidden:YES animated:NO];
+    if ([self shouldDisplayIndicatorForKey:kIndicatorKeyABXYCenter]) {
+        abxy = [self abxyIndicatorPosition];
+        if (!isnan(abxy.x) && !isnan(abxy.y)) have |= 2;
     }
+    [OSCAnchorOverlay updateOwner:self view:_view dpad:dpad abxy:abxy have:have hidden:_obscuredByAlpha off:_suspended];
 }
 
-- (void)updateIndicatorForKey:(NSString *)key withLayer:(CALayer *)layer {
-    if (!key) {
-        return;
+// One finger landed: tell the dots what it hit (for their idle dimming).
+- (void)osc_noteAnchorTouch:(UITouch *)touch captured:(BOOL)captured {
+    if (![self osc_drivesAnchorDots]) return;
+    int kind = OSC_ANCHOR_TOUCH_STREAM, key = 0;
+    if (touch == _dpadTouch) kind = OSC_ANCHOR_TOUCH_DPAD;
+    else if (touch == _lsTouch || touch == _rsTouch) kind = OSC_ANCHOR_TOUCH_STICK;
+    else if ([_deadTouches containsObject:touch]) kind = OSC_ANCHOR_TOUCH_DEADZONE;
+    else if (captured) {
+        UITouch *slots[] = { _aTouch, _bTouch, _xTouch, _yTouch, _startTouch, _selectTouch, _l1Touch, _r1Touch, _l2Touch, _r2Touch, _l3Touch, _r3Touch };
+        kind = OSC_ANCHOR_TOUCH_BUTTON;
+        for (int i = 0; i < (int)(sizeof slots / sizeof slots[0]); i++) if (slots[i] == touch) { key = i + 1; break; }
     }
-    CAShapeLayer *highlight = _buttonCenterIndicators[key];
-    CAShapeLayer *base = _buttonCenterIndicatorBases[key];
-    if (!highlight && !base) {
-        return;
-    }
+    [OSCAnchorOverlay noteTouchKind:kind key:key];
+}
 
-    CGPoint position = CGPointZero;
-    BOOL hasValidPosition = NO;
-
-    if ([key isEqualToString:kIndicatorKeyDPadCenter]) {
-        position = [self dPadIndicatorPosition];
-        hasValidPosition = !isnan(position.x) && !isnan(position.y);
-    } else if ([key isEqualToString:kIndicatorKeyABXYCenter]) {
-        position = [self abxyIndicatorPosition];
-        hasValidPosition = !isnan(position.x) && !isnan(position.y);
-    } else if (layer) {
-        CGPoint centerPoint = [self centerPointForLayer:layer];
-        hasValidPosition = !isnan(centerPoint.x) && !isnan(centerPoint.y);
-        if (hasValidPosition) {
-            position = centerPoint;
-        }
-    }
-
-    if (!hasValidPosition) {
-        return;
-    }
-
-    if (highlight) {
-        highlight.position = position;
-    }
-    if (base) {
-        base.position = position;
-    }
+- (void)osc_noteAnchorHeld {
+    if (![self osc_drivesAnchorDots]) return;
+    [OSCAnchorOverlay noteHeld:(_dpadTouch != nil || _lsTouch != nil || _rsTouch != nil)];
 }
 
 - (CGPoint)centerPointForLayer:(CALayer *)layer {
@@ -2980,7 +2888,7 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
         size_t count = sizeof(layers) / sizeof(layers[0]);
         for (size_t idx = 0; idx < count; idx++) {
             CALayer *layer = layers[idx];
-            if (layer && !layer.hidden) {
+            if (layer && layer.superlayer && !layer.hidden) {
                 return YES;
             }
         }
@@ -2991,7 +2899,7 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
         size_t count = sizeof(layers) / sizeof(layers[0]);
         for (size_t idx = 0; idx < count; idx++) {
             CALayer *layer = layers[idx];
-            if (layer && !layer.hidden) {
+            if (layer && layer.superlayer && !layer.hidden) {
                 return YES;
             }
         }
@@ -2999,37 +2907,11 @@ typedef NS_ENUM(NSInteger, OscTapSlot) {
     }
 
     CALayer *layer = [self layerForIndicatorKey:key];
-    return layer && !layer.hidden;
-}
-
-- (void)setButtonCenterIndicatorsHidden:(BOOL)hidden animated:(BOOL)animated {
-    if (!_buttonCenterIndicators.count) {
-        return;
-    }
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:!animated];
-    [_buttonCenterIndicators enumerateKeysAndObjectsUsingBlock:^(NSString *key, CAShapeLayer *highlight, BOOL *stop) {
-        BOOL suppressed = ![self shouldDisplayIndicatorForKey:key];
-        BOOL effectiveHidden = hidden || suppressed;
-        highlight.hidden = effectiveHidden;
-        highlight.opacity = effectiveHidden ? 0.0f : 1.0f;
-        CAShapeLayer *base = _buttonCenterIndicatorBases[key];
-        if (base) {
-            base.hidden = effectiveHidden;
-            base.opacity = effectiveHidden ? 0.0f : 1.0f;
-        }
-    }];
-    [CATransaction commit];
+    return layer && layer.superlayer && !layer.hidden;
 }
 
 - (void)dealloc {
-    for (CAShapeLayer *indicator in _buttonCenterIndicators.allValues) {
-        [indicator removeFromSuperlayer];
-    }
-    for (CAShapeLayer *base in _buttonCenterIndicatorBases.allValues) {
-        [base removeFromSuperlayer];
-    }
+    if ([self isMemberOfClass:[OnScreenControls class]]) [OSCAnchorOverlay ownerGone:self];
 }
 
 @end

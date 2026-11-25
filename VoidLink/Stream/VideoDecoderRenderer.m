@@ -12,6 +12,7 @@
 #import "DataManager.h"
 #import "TemporarySettings.h"
 #import "VideoDecoderRenderer.h"
+#import "StreamLumaProbe.h"
 #import "FrameQueue.h"
 #import "Plot.h"
 #import "PlatformThreads.h"
@@ -1084,6 +1085,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                 [self->_letterboxDetector analyzePixelBuffer:(CVPixelBufferRef)imageBuffer];
                 // Chrome capsule backdrop (throttled to ~1 Hz; no-op when disabled).
                 [self->_backdropBlur offerPixelBuffer:(CVPixelBufferRef)imageBuffer];
+                // OSC reference dots' luma map (~10 Hz; no-op while the dots are off).
+                [[StreamLumaProbe shared] offerPixelBuffer:(CVPixelBufferRef)imageBuffer];
 
                 // AVSampleBuffer path: package into a SampleBuffer
                 if (self->_renderingBackend == RENDER_AVSB) {

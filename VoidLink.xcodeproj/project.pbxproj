@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1B2C3D401LUMAPRBB0001 /* StreamLumaProbe.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D401LUMAPRBM0001 /* StreamLumaProbe.m */; };
+		A1B2C3D401ANCHOROB0001 /* OSCAnchorOverlay.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D401ANCHOROM0001 /* OSCAnchorOverlay.m */; };
 		017883F22E73B68000235B70 /* AutoEnterDesktopIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 017883F02E73B68000235B70 /* AutoEnterDesktopIntent.swift */; };
 		18341A042DEB662C0094E5F2 /* FixedTintImageView.m in Sources */ = {isa = PBXBuildFile; fileRef = 18341A032DEB662C0094E5F2 /* FixedTintImageView.m */; };
 		187F4B282E04658A00EECC59 /* WidgetPanelStackView.m in Sources */ = {isa = PBXBuildFile; fileRef = 187F4B272E04658A00EECC59 /* WidgetPanelStackView.m */; };
@@ -161,6 +163,11 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		A1B2C3D401LUMAPRBM0001 /* StreamLumaProbe.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = StreamLumaProbe.m; sourceTree = "<group>"; };
+		A1B2C3D401LUMAPRBH0001 /* StreamLumaProbe.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = StreamLumaProbe.h; sourceTree = "<group>"; };
+		A1B2C3D401ANCHOROM0001 /* OSCAnchorOverlay.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = OSCAnchorOverlay.m; sourceTree = "<group>"; };
+		A1B2C3D401ANCHOROH0001 /* OSCAnchorOverlay.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = OSCAnchorOverlay.h; sourceTree = "<group>"; };
+		A1B2C3D401ANCHORLH0001 /* OSCAnchorLogic.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = OSCAnchorLogic.h; sourceTree = "<group>"; };
 		017883F02E73B68000235B70 /* AutoEnterDesktopIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoEnterDesktopIntent.swift; sourceTree = "<group>"; };
 		1829CE3D2E2154DF0074A99A /* SceneDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SceneDelegate.h; sourceTree = "<group>"; };
 		1829CE3E2E2154DF0074A99A /* SceneDelegate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SceneDelegate.m; sourceTree = "<group>"; };
@@ -712,6 +719,9 @@
 				843CC7EF2C1E757D00BBC475 /* NativeTouchPointer.m */,
 				FB4678EB1A50C40900377732 /* OnScreenControls.h */,
 				FB4678EC1A50C40900377732 /* OnScreenControls.m */,
+				A1B2C3D401ANCHOROM0001 /* OSCAnchorOverlay.m */,
+				A1B2C3D401ANCHOROH0001 /* OSCAnchorOverlay.h */,
+				A1B2C3D401ANCHORLH0001 /* OSCAnchorLogic.h */,
 				FB1A674B2131E65900507771 /* KeyboardSupport.h */,
 				FB1A674C2131E65900507771 /* KeyboardSupport.m */,
 				9897B6A0221260EF00966419 /* VoidController.m */,
@@ -771,6 +781,8 @@
 				A1B2C3D401LETTERBOXM0001 /* StreamLetterboxDetector.m */,
 				A1B2C3D401BACKDROPBH0001 /* StreamBackdropBlur.h */,
 				A1B2C3D401BACKDROPBM0001 /* StreamBackdropBlur.m */,
+				A1B2C3D401LUMAPRBM0001 /* StreamLumaProbe.m */,
+				A1B2C3D401LUMAPRBH0001 /* StreamLumaProbe.h */,
 				A1B2C3D401HOSTSTATEH0001 /* HostStateClient.h */,
 				A1B2C3D401HOSTSTATEM0001 /* HostStateClient.m */,
 				A1B2C3D401GAMEASPECTH001 /* GameAspectMemory.h */,
@@ -1122,6 +1134,8 @@
 				FB9AFD371A7E02DB00872C98 /* HttpRequest.m in Sources */,
 				1888C1932E24C41000108730 /* AboutView.swift in Sources */,
 				FB4678ED1A50C40900377732 /* OnScreenControls.m in Sources */,
+				A1B2C3D401LUMAPRBB0001 /* StreamLumaProbe.m in Sources */,
+				A1B2C3D401ANCHOROB0001 /* OSCAnchorOverlay.m in Sources */,
 				84E1CDFA2C4FE83400547904 /* SwiftLocalizationHelper.swift in Sources */,
 				FB290D0019B2C406004C83CF /* main.m in Sources */,
 				9896219723D15C7000211983 /* X1Kit.swift in Sources */,

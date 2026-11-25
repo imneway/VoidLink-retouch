@@ -27,6 +27,7 @@
 #import "StreamView.h"
 #import "GameAspectMemory.h"
 #import "StreamGestureBindings.h"
+#import "OSCAnchorOverlay.h"
 
 static NSString *const VLPullDownButtonIdentifier = @"pullDownButton";
 
@@ -129,6 +130,8 @@ static void *VLSegmentPullDownKVOContext = &VLSegmentPullDownKVOContext;
     UIStackView *_streamTouchBlockStack;
     UIStackView *_modeSwitchCornerStack;
     UISwitch *_modeSwitchCornerSwitch;
+    UIStackView *_oscAnchorStack;
+    UIButton *_oscAnchorButton;
     UIStackView *_emulatorAutoPauseStack;
     UISwitch *_emulatorAutoPauseSwitch;
     UIStackView *_swapXyStack;
@@ -889,6 +892,53 @@ BOOL isCustomResolution(int resolutionSelected) {
     [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:StreamModeSwitchCornerDefaultsKey];
 }
 
+// "Reference dots when hidden": style pull-down (Off / Flip / Glass). During a
+// stream the menu also offers the on-stream tuner, which opens once the
+// sidebar has closed (StreamFrameViewController's reconfigure pass).
+- (void)installOscAnchorControl {
+    if (_oscAnchorStack) return;
+    UILabel *label = [self gestureRowLabelWithText:[LocalizationHelper localizedStringForKey:@"Reference dots when hidden"]];
+    _oscAnchorButton = [self gestureRowButtonWithSymbol:@"chevron.up.chevron.down"];
+    _oscAnchorButton.showsMenuAsPrimaryAction = YES;
+    __weak typeof(self) weakSelf = self;
+    _oscAnchorButton.menu = [UIMenu menuWithTitle:@"" children:@[[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        completion([weakSelf oscAnchorMenuElements] ?: @[]);
+    }]]];
+    _oscAnchorStack = [self gestureRowWithLabel:label button:_oscAnchorButton];
+    [self refreshOscAnchorRow];
+}
+
+- (NSArray<UIMenuElement *> *)oscAnchorMenuElements {
+    NSInteger current = [OSCAnchorOverlay effectiveStyle];
+    NSMutableArray<UIMenuElement *> *styles = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *style in @[@0, @2, @5]) {
+        UIAction *item = [UIAction actionWithTitle:[OSCAnchorOverlay localizedTitleForStyle:style.integerValue] image:nil identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+            [OSCAnchorOverlay setStyle:style.integerValue];
+            [weakSelf refreshOscAnchorRow];
+        }];
+        item.state = style.integerValue == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+        if (style.integerValue == 5 && ![OSCAnchorOverlay glassAvailable]) item.attributes = UIMenuElementAttributesDisabled;
+        [styles addObject:item];
+    }
+    NSMutableArray<UIMenuElement *> *elements = [NSMutableArray arrayWithObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:styles]];
+    if (self.mainFrameViewController.settingsExpandedInStreamView) {
+        UIAction *tune = [UIAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Adjust on Stream…"]
+                                             image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+            [OSCAnchorOverlay requestTuner];
+            [weakSelf.mainFrameViewController closeSettingViewAnimated:YES];
+        }];
+        [elements addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[tune]]];
+    }
+    return elements;
+}
+
+- (void)refreshOscAnchorRow {
+    if (_oscAnchorButton) [self setTitle:[OSCAnchorOverlay localizedTitleForStyle:[OSCAnchorOverlay effectiveStyle]] forGestureButton:_oscAnchorButton];
+}
+
 // "Pause Emulator When Away": the stream tells the host agent when the user
 // leaves / comes back, and the agent pauses / resumes an emulator. On by
 // default; applies at once (a running stream updates the agent).
@@ -1473,6 +1523,9 @@ BOOL isCustomResolution(int resolutionSelected) {
     // 5. On-Screen Controls
     MenuSectionView *oscSection = [self newSectionWithTitle:[LocalizationHelper localizedStringForKey:@"Settings Section: On-Screen Controls"] icon:@"circle.grid.2x2" size:19];
     [self addSetting:self.onScreenWidgetStack ofId:@"onScreenWidgetStack" withInfoTag:YES withDynamicLabel:YES to:oscSection];
+    [self installOscAnchorControl];
+    [self refreshOscAnchorRow];
+    [self addSetting:_oscAnchorStack ofId:@"oscAnchorStack" withInfoTag:NO withDynamicLabel:NO to:oscSection];
     [self installStreamTouchBlockControl];
     [self addSetting:_streamTouchBlockStack ofId:@"streamTouchBlockStack" withInfoTag:NO withDynamicLabel:NO to:oscSection];
     [self installModeSwitchCornerControl];

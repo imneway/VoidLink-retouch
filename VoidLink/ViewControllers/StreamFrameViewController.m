@@ -39,6 +39,7 @@
 #import "HttpManager.h"
 #import "ServerInfoResponse.h"
 #import "HttpRequest.h"
+#import "OSCAnchorOverlay.h"
 #include <errno.h>
 
 #include <sys/socket.h>
@@ -1015,6 +1016,10 @@ static const NSTimeInterval kStreamSessionResetGapSeconds = 15 * 60;
     if (_timeLabel && _batteryLabel) {
         [self updateTimeBatteryDisplay];
     }
+    // Hidden-OSC reference dots: re-place them now that the video is
+    // re-stacked / snapped, then open their tuner if the sidebar asked for it.
+    [OSCAnchorOverlay refresh];
+    [OSCAnchorOverlay openTunerIfRequested];
 }
 
 - (void)applySnapToTopIfNeeded {
@@ -3688,6 +3693,14 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
     viewIsBeingResized = false;
     [super viewDidLoad];
 
+    // The OSC reference dots map their positions into the decoded frame to
+    // read its brightness (StreamLumaProbe).
+    __weak typeof(self) weakSelfForAnchor = self;
+    [OSCAnchorOverlay setVideoRectProvider:^CGRect{
+        __strong typeof(weakSelfForAnchor) strongSelf = weakSelfForAnchor;
+        return strongSelf ? [strongSelf backdrop_videoRectInView] : CGRectNull;
+    }];
+
     [self.navigationController setNavigationBarHidden:YES animated:YES];
     
     [UIApplication sharedApplication].idleTimerDisabled = YES;
@@ -4066,6 +4079,7 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
 
 - (void)openWidgetLayoutTool{
     _streamView.widgetToolOpened = true;
+    [OSCAnchorOverlay setEditing:YES];
     [self stream_suspendOrientationLockAndRefresh];
     [self->_streamView disableOnScreenControls];
     [self->_streamView clearOnScreenWidgets]; // clear all onScreenKeyboardButtons before entering edit mode
@@ -4131,6 +4145,7 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
 - (void)oscLayoutClosed{
     // Handle the callback
     _streamView.widgetToolOpened = false;
+    [OSCAnchorOverlay setEditing:NO];
     // The editor leaves whatever layout was being edited selected; the stream shows
     // the scene's layout. Pick it before the reloads below.
     [self osc_selectSceneLayout];
