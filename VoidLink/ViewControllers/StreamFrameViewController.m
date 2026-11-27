@@ -2761,20 +2761,50 @@ static const NSTimeInterval kAgentParkSettle = 0.2;
 
 #pragma mark - OSC visibility & hide mode
 
-// One visibility bit (`_oscHidden`, toggled by the right-edge swipe and driven
-// by the letterbox detector) and one mode that decides what hidden means:
-//   game    -> OscPresentationTranslucent (alpha ~0, still tappable)
-//   desktop -> OscPresentationOff        (hidden + non-interactive, touch = mouse)
-// Nothing is torn down in either state. The bottom chrome (mode / ratio / gyro /
-// rotation buttons, time + battery) follows the visibility bit, which is why the
-// old ON/OFF button could no longer own it: it hid together with the OSC.
+// State, outermost first (osc_applyPresentation turns it into one presentation):
+//   _oscAwaitingStream   before connectionStarted: Off, nothing else counts.
+//   _oscHidden           the visibility bit. Right-edge swipe (setOscHidden:),
+//                        the GAME/DESK corner, and the scene verdict write it.
+//   hide mode            what "hidden" means (osc_effectiveHideMode):
+//                          GAME -> Translucent (alpha ~0, still tappable, with
+//                                  the reference dots, OSCAnchorOverlay)
+//                          DESK -> Off (non-interactive, touch = mouse)
+//                        _oscModeOverride (corner, per stream) or, under AUTO,
+//                        the scene: _oscDetectedContent from the host agent or
+//                        the letterbox detector. No verdict source -> GAME.
+//   _oscManualVisibility a swipe since the last real scene change: shields the
+//                        user's choice from game <-> ambiguous flaps.
+//   temporary layers     agent park (_oscAgentSuspended), hold-to-suspend in
+//                        OnScreenControls: drawn over all of the above, never
+//                        write _oscHidden, so lifting them restores it.
+// Nothing is torn down in any state. The bottom chrome (mode / ratio / gyro /
+// rotation buttons, time + battery) follows the visibility bit.
 //
-// Auto mode needs the host display to match the iPad's aspect ratio (the
-// "iPad-size" virtual display): a 16:9 game then arrives letterboxed inside the
-// frame while the desktop fills it. On a plain 16:9 host nothing can be told
-// apart, so the mode falls back to game and the manual visibility is persisted
-// like before.
-static NSString * const kOscHiddenKey = @"oscHidden";
+// Remembered across streams: the visibility the user last chose in a GAME
+// scene (kOscHiddenKey). A swipe saves it whenever the effective mode is GAME;
+// every time a scene resolves to game (stream start, desk -> game, back to
+// AUTO, the agent / detector going away) the OSC comes up that way. DESK is
+// always "out of the way": a swipe there is for the moment and isn't saved.
+// The corner's GAME is an explicit "give me the controller" and shows the OSC
+// whatever the saved choice.
+//
+// Auto needs a verdict source: the host agent, or the pixel detector on a host
+// display shaped like the screen (a 16:9 game arrives letterboxed, the desktop
+// fills the frame). On a plain 16:9 host without the agent nothing can be told
+// apart: the mode stays GAME and only the saved choice applies.
+// Hidden in GAME scenes. A new key: the old global "oscHidden" was only written
+// on streams without auto, so for agent users it may hold a years-old value.
+static NSString * const kOscHiddenKey = @"oscGameHidden";
+
+- (BOOL)osc_savedGameHidden {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kOscHiddenKey];
+}
+
+// The visibility a scene starts with: game -> the saved choice, anything else
+// (desktop, ambiguous, unknown) -> out of the way.
+- (BOOL)osc_hiddenForContent:(StreamContentClass)content {
+    return content == StreamContentClassGame ? [self osc_savedGameHidden] : YES;
+}
 
 // Auto mode has a verdict source: the pixel detector (needs decoded frames
 // and a matching aspect) or the host agent (any stream, once connected).
@@ -3023,8 +3053,9 @@ static const NSTimeInterval kAudioLeaveGameHold = 1.0;
 - (void)setOscHidden:(BOOL)hidden {
     _oscHidden = hidden;
     _oscManualVisibility = YES;
-    if (![self osc_autoActive]) {
+    if ([self osc_effectiveHideMode] == OscHideModeGame) {
         [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:kOscHiddenKey];
+        Log(LOG_I, @"OSC %@ in game scenes (saved)", hidden ? @"hidden" : @"shown");
     }
     [self osc_applyPresentation];
 }
@@ -3057,8 +3088,12 @@ static const NSTimeInterval kAudioLeaveGameHold = 1.0;
     if (_oscModeOverride == OscHideModeAuto && [self osc_autoActive]) {
         _oscManualVisibility = NO;
         if (_oscDetectedContent != StreamContentClassUnknown) {
-            _oscHidden = (_oscDetectedContent != StreamContentClassGame);
+            _oscHidden = [self osc_hiddenForContent:_oscDetectedContent];
         }
+    } else if (_oscModeOverride == OscHideModeAuto) {
+        // No verdict source: AUTO means GAME, with the saved visibility.
+        _oscManualVisibility = NO;
+        _oscHidden = [self osc_savedGameHidden];
     }
     [self osc_applyPresentation];
 }
@@ -3093,7 +3128,7 @@ static const NSTimeInterval kAudioLeaveGameHold = 1.0;
         // first frame, and the OSC appears by itself once a game comes up.
         _oscHidden = YES;
     } else {
-        _oscHidden = [[NSUserDefaults standardUserDefaults] boolForKey:kOscHiddenKey];
+        _oscHidden = [self osc_savedGameHidden];
     }
     [self osc_applyPresentation];
 }
@@ -3140,8 +3175,8 @@ static const NSTimeInterval kAudioLeaveGameHold = 1.0;
     _oscManualVisibility = NO;
     [self layout_update];                    // Unknown content: back to the orientation's layout
     if (!applicable) {
-        // Back on a non-matching screen: the old manual visibility applies again.
-        _oscHidden = [[NSUserDefaults standardUserDefaults] boolForKey:kOscHiddenKey];
+        // Back on a non-matching screen: GAME by default, with the saved choice.
+        _oscHidden = [self osc_savedGameHidden];
     }
     if (!self->_streamView.widgetToolOpened) [self osc_applyPresentation];
     // The caller applies the snap layout right after this.
@@ -3200,8 +3235,8 @@ static NSString *OscContentClassName(StreamContentClass c) {
         if (confirmedDesktop) _oscModeOverride = OscHideModeAuto;
         if (realChange) _oscManualVisibility = NO;
         BOOL manual = !realChange && ((_oscModeOverride != OscHideModeAuto) || _oscManualVisibility);
-        // Game -> bring the OSC up; otherwise put it away so touch drives the mouse.
-        if (!manual) _oscHidden = (contentClass != StreamContentClassGame);
+        // Game -> the saved game visibility; otherwise put it away so touch drives the mouse.
+        if (!manual) _oscHidden = [self osc_hiddenForContent:contentClass];
         Log(LOG_I, @"OSC auto hide-mode [%@]: content %@ -> %@, fits 16:9 %d, %@",
             source, OscContentClassName(previous), OscContentClassName(contentClass), fitsSixteenNine,
             manual ? @"manual settings kept" : @"applied");
@@ -3530,6 +3565,12 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
     Log(LOG_I, @"[HostAgent] stale, falling back to %@", OscContentClassName(cls));
     if (cls != StreamContentClassUnknown) {
         [self osc_applyContentClass:cls fits:detector.currentFitsSixteenNine source:@"detector(fallback)"];
+    } else if (_oscModeOverride == OscHideModeAuto && ![self osc_autoActive]) {
+        // The agent was the only verdict source: AUTO falls back to GAME, so
+        // whatever its last desk verdict set gives way to the saved game choice.
+        _oscDetectedContent = StreamContentClassUnknown;
+        _oscManualVisibility = NO;
+        _oscHidden = [self osc_savedGameHidden];
     }
     [self osc_applyPresentation];
 }
@@ -4123,7 +4164,8 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
         // The host changed resolution mid-stream. If the stream no longer matches
         // the screen, letterboxing can't be read any more — and a game switching
         // the display to its own 16:9 mode is itself a strong "game" signal, so
-        // bring the OSC up. Back to a matching aspect: auto resumes from scratch.
+        // the OSC takes the saved game visibility. Back to a matching aspect:
+        // auto resumes from scratch.
         BOOL wasApplicable = _oscAutoDetectApplicable;
         [self osc_updateAutoDetectApplicabilityForStreamAspect:aspectRatio];
         _oscDetectedContent = StreamContentClassUnknown;
@@ -4133,7 +4175,7 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
         if (wasApplicable && !_oscAutoDetectApplicable) {
             _oscModeOverride = OscHideModeAuto;
             _oscManualVisibility = NO;
-            _oscHidden = NO;
+            _oscHidden = [self osc_savedGameHidden];   // a game's own 16:9 mode: game scene
         }
         if (!self->_streamView.widgetToolOpened) {
             [self osc_applyPresentation];
