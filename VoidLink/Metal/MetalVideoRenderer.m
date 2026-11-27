@@ -19,81 +19,117 @@
 
 #define MAX_VIDEO_PLANES 3
 
+// Layout must match CscParams in Shaders.metal / Shaders-Linear.metal.
 struct CscParams {
     vector_float3 matrix[3];
     vector_float3 offsets;
+    vector_float2 chromaOffset;
 };
 
 struct ParamBuffer {
     struct CscParams cscParams;
 };
 
-static const struct CscParams k_CscParams_Bt601Lim = {
-    // CSC Matrix
-    {{1.1644f, 0.0f, 1.5960f}, {1.1644f, -0.3917f, -0.8129f}, {1.1644f, 2.0172f, 0.0f}},
-
-    // Offsets
-    {16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f},
-};
-static const struct CscParams k_CscParams_Bt601Full = {
-    {
-        {1.0f, 0.0f, 1.4020f},
-        {1.0f, -0.3441f, -0.7141f},
-        {1.0f, 1.7720f, 0.0f},
-    },
-    {0.0f, 128.0f / 255.0f, 128.0f / 255.0f},
-};
-static const struct CscParams k_CscParams_Bt709Lim = {
-    {
-        {1.1644f, 0.0f, 1.7927f},
-        {1.1644f, -0.2132f, -0.5329f},
-        {1.1644f, 2.1124f, 0.0f},
-    },
-    {16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f},
-};
-static const struct CscParams k_CscParams_Bt709Full = {
-    {
-        {1.0f, 0.0f, 1.5748f},
-        {1.0f, -0.1873f, -0.4681f},
-        {1.0f, 1.8556f, 0.0f},
-    },
-    {0.0f, 128.0f / 255.0f, 128.0f / 255.0f},
-};
-static const struct CscParams k_CscParams_Bt2020Lim = {
-    {
-        {1.1644f, 0.0f, 1.6781f},
-        {1.1644f, -0.1874f, -0.6505f},
-        {1.1644f, 2.1418f, 0.0f},
-    },
-    {16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f},
+// What a decoded pixel buffer actually holds. VideoToolbox delivers data in
+// the range and depth of the buffer's pixel format, whatever the bitstream
+// said, so this (not the format description) decides the conversion.
+struct VLPixelLayout {
+    int bitDepth;       // significant bits per sample
+    int containerBits;  // bits per sample in the Metal texture (8 or 16)
+    BOOL fullRange;
 };
 
-static const struct CscParams k_CscParams_Bt2020Lim_10bit = {
-    {
-        {1.1644f, 0.0f, 1.6781f},
-        {1.1644f, -0.1874f, -0.6505f},
-        {1.1644f, 2.1418f, 0.0f},
-    },
-    {64.0f / 1023.0f, 512.0f / 1023.0f, 512.0f / 1023.0f},
-};
+static BOOL VLPixelLayoutForFormat(OSType format, struct VLPixelLayout *layout) {
+    switch (format) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+            *layout = (struct VLPixelLayout){8, 8, NO};
+            return YES;
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+            *layout = (struct VLPixelLayout){8, 8, YES};
+            return YES;
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+            *layout = (struct VLPixelLayout){10, 16, NO};
+            return YES;
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+            *layout = (struct VLPixelLayout){10, 16, YES};
+            return YES;
+        default:
+            return NO;
+    }
+}
 
-static const struct CscParams k_CscParams_Bt2020Full = {
-    {
-        {1.0f, 0.0f, 1.4746f},
-        {1.0f, -0.1646f, -0.5714f},
-        {1.0f, 1.8814f, 0.0f},
-    },
-    {0.0f, 128.0f / 255.0f, 128.0f / 255.0f},
-};
+// YCbCr -> RGB constants for the shaders, which compute
+//   rgb = matrix * (sample - offsets)
+// on raw texture samples. A sample is code / (2^containerBits - 1) with the
+// code left-aligned in the container (10-bit planes arrive as code << 6 in
+// R16), so that scale is folded in here instead of being undone per pixel.
+// The matrix is derived from the luma coefficients rather than tabulated, so
+// 10-bit limited range gets its own 876/896 excursions instead of reusing the
+// 8-bit 219/224 ones.
+static struct CscParams VLMakeCscParams(int colorspace, struct VLPixelLayout layout) {
+    double kr, kb;
+    switch (colorspace) {
+        case COLORSPACE_REC_709:
+            kr = 0.2126; kb = 0.0722;
+            break;
+        case COLORSPACE_REC_2020:
+            kr = 0.2627; kb = 0.0593;
+            break;
+        case COLORSPACE_REC_601:
+        default:
+            kr = 0.299; kb = 0.114;
+            break;
+    }
+    double kg = 1.0 - kr - kb;
 
-static const struct CscParams k_CscParams_Bt2020Full_10bit = {
-    {
-        {1.0f, 0.0f, 1.4746f},
-        {1.0f, -0.1646f, -0.5714f},
-        {1.0f, 1.8814f, 0.0f},
-    },
-    {0.0f, 512.0f / 1023.0f, 512.0f / 1023.0f},
-};
+    int shift = layout.bitDepth - 8;
+    double codeMax = (double)((1 << layout.bitDepth) - 1);
+    double lumaMin = layout.fullRange ? 0.0 : (double)(16 << shift);
+    double lumaRange = layout.fullRange ? codeMax : (double)(219 << shift);
+    double chromaRange = layout.fullRange ? codeMax : (double)(224 << shift);
+    double chromaMid = (double)(1 << (layout.bitDepth - 1));
+
+    // code = sample * codesPerUnit
+    double codesPerUnit = (double)((1 << layout.containerBits) - 1) / (double)(1 << (layout.containerBits - layout.bitDepth));
+    double y = codesPerUnit / lumaRange;
+    double c = codesPerUnit / chromaRange;
+
+    struct CscParams params;
+    params.matrix[0] = simd_make_float3((float)y, 0.0f, (float)(2.0 * (1.0 - kr) * c));
+    params.matrix[1] = simd_make_float3((float)y,
+                                        (float)(-2.0 * kb * (1.0 - kb) / kg * c),
+                                        (float)(-2.0 * kr * (1.0 - kr) / kg * c));
+    params.matrix[2] = simd_make_float3((float)y, (float)(2.0 * (1.0 - kb) * c), 0.0f);
+    params.offsets = simd_make_float3((float)(lumaMin / codesPerUnit),
+                                      (float)(chromaMid / codesPerUnit),
+                                      (float)(chromaMid / codesPerUnit));
+    params.chromaOffset = simd_make_float2(0.0f, 0.0f);
+    return params;
+}
+
+// Where chroma samples sit relative to the luma grid, as the shift (in luma
+// texels) to add to the chroma lookup. Unspecified means left-sited, which is
+// what H.264/HEVC default to and what Sunshine's encoders signal.
+static vector_float2 VLChromaSitingShift(CFStringRef location) {
+    if (location) {
+        if (CFEqual(location, kCVImageBufferChromaLocation_Center)) {
+            return simd_make_float2(0.0f, 0.0f);
+        } else if (CFEqual(location, kCVImageBufferChromaLocation_TopLeft)) {
+            return simd_make_float2(0.5f, 0.5f);
+        } else if (CFEqual(location, kCVImageBufferChromaLocation_Top)) {
+            return simd_make_float2(0.0f, 0.5f);
+        } else if (CFEqual(location, kCVImageBufferChromaLocation_BottomLeft)) {
+            return simd_make_float2(0.5f, -0.5f);
+        } else if (CFEqual(location, kCVImageBufferChromaLocation_Bottom)) {
+            return simd_make_float2(0.0f, -0.5f);
+        }
+    }
+    return simd_make_float2(0.5f, 0.0f);
+}
 
 struct Vertex {
     vector_float4 position;
@@ -120,11 +156,6 @@ CFStringRef __currentColorSpace;
     // one past a [MAX_VIDEO_PLANES] array.
     id<MTLRenderPipelineState> _videoPipelineState[MAX_VIDEO_PLANES + 1];
     MTLPixelFormat _videoPipelinePixelFormat[MAX_VIDEO_PLANES + 1];
-    // Input bit depth is baked into the fragment shader but was not part of
-    // the cache key: an 8↔10-bit input switch that doesn't change the layer
-    // pixel format would silently reuse the wrong shader. Also lets the
-    // prewarmed pipeline be safely re-validated against the real first frame.
-    BOOL _videoPipelineIs10Bit[MAX_VIDEO_PLANES + 1];
     id<MTLLibrary> _defaultLibrary;
     MTLRenderPassDescriptor *_renderPassDescriptor;
     CVMetalTextureCacheRef _textureCache;
@@ -137,6 +168,9 @@ CFStringRef __currentColorSpace;
     size_t _lastDrawableWidth;
     size_t _lastDrawableHeight;
     id<MTLBuffer> _CscParamsBuffer;
+    // Last constants uploaded to _CscParamsBuffer; rebuilt when they change.
+    struct CscParams _lastCscParams;
+    BOOL _hasCscParams;
     id<MTLBuffer> _VideoVertexBuffer;
     
     CFStringRef _nonFullHdrColorSpace;
@@ -161,9 +195,9 @@ CFStringRef __currentColorSpace;
         _lastColorSpace = -1;
         _lastFullRange = NO;
         
-        // Initialize default CSC parameters buffer with BT.601 limited range
+        // Placeholder until the first frame's constants are computed
         struct ParamBuffer defaultParamBuffer;
-        defaultParamBuffer.cscParams = k_CscParams_Bt601Lim;
+        defaultParamBuffer.cscParams = VLMakeCscParams(COLORSPACE_REC_601, (struct VLPixelLayout){8, 8, NO});
         MTLResourceOptions bufferOptions = MTLResourceStorageModeShared;
         _CscParamsBuffer = [_device newBufferWithBytes:(void *)&defaultParamBuffer length:sizeof(defaultParamBuffer) options:bufferOptions];
         _lastPresented = 0.0f;
@@ -188,14 +222,12 @@ CFStringRef __currentColorSpace;
         // Prewarm the expected pipeline while the connection handshake runs
         // (seconds of idle time) so the first frame doesn't stall on shader
         // library load + PSO compilation. Prediction: biplanar YUV into the
-        // initial layer format; 10-bit input goes with HDR. If the stream
-        // turns out different, the first frame just builds the right one
-        // lazily — exactly the pre-prewarm behavior.
-        BOOL expected10Bit = _hdrEnabled;
+        // initial layer format. If the stream turns out different, the first
+        // frame just builds the right one lazily — exactly the pre-prewarm
+        // behavior.
         dispatch_async(_sq, ^{
             [self ensureVideoPipelineForPlanes:2
                              framebufferFormat:drawablePixelFormat
-                                  is10BitInput:expected10Bit
                                 isPackedFormat:NO];
         });
     }
@@ -379,6 +411,9 @@ CFStringRef __currentColorSpace;
     if (fullRangeRef && CFGetTypeID(fullRangeRef) == CFBooleanGetTypeID()) {
         *isFullRange = CFBooleanGetValue(fullRangeRef);
     }
+    else if (fullRangeRef && CFGetTypeID(fullRangeRef) == CFNumberGetTypeID()) {
+        *isFullRange = [(__bridge NSNumber *)fullRangeRef boolValue];
+    }
 
     // Colorspace
     CFStringRef frame_color = CFDictionaryGetValue(ext, kCVImageBufferColorPrimariesKey);
@@ -403,13 +438,11 @@ CFStringRef __currentColorSpace;
         CGColorSpaceRef newColorSpace = nil;
         MTLPixelFormat newPixelFormat = layer.pixelFormat;
         BOOL isHDR = NO;
-        struct ParamBuffer paramBuffer;
 
         switch (colorspace) {
             case COLORSPACE_REC_709:
                 newColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
                 newPixelFormat = MTLPixelFormatBGRA8Unorm;
-                paramBuffer.cscParams = (fullRange ? k_CscParams_Bt709Full : k_CscParams_Bt709Lim);
                 break;
             case COLORSPACE_REC_2020: {
                 CFDictionaryRef ext = [frame getFormatDescExtensions];
@@ -423,17 +456,11 @@ CFStringRef __currentColorSpace;
                     newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
                     newPixelFormat = _nonFullHdrPixelFormat;
                 }
-                if (isHDR) {
-                    paramBuffer.cscParams = (fullRange ? k_CscParams_Bt2020Full_10bit : k_CscParams_Bt2020Lim_10bit);
-                } else {
-                    paramBuffer.cscParams = (fullRange ? k_CscParams_Bt2020Full : k_CscParams_Bt2020Lim);
-                }
                 break;
             }
             case COLORSPACE_REC_601:
                 newColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
                 newPixelFormat = MTLPixelFormatBGRA8Unorm;
-                paramBuffer.cscParams = (fullRange ? k_CscParams_Bt601Full : k_CscParams_Bt601Lim);
         }
 
         // The CAMetalLayer retains the CGColorSpace
@@ -499,17 +526,6 @@ CFStringRef __currentColorSpace;
             CGColorSpaceRelease(newColorSpace);
         }
 
-        // Create the new colorspace parameter buffer for our fragment shader
-        MTLResourceOptions bufferOptions = MTLResourceStorageModeShared;
-        id<MTLBuffer> newCscParamsBuffer = [_device newBufferWithBytes:(void *)&paramBuffer length:sizeof(paramBuffer) options:bufferOptions];
-        if (!newCscParamsBuffer) {
-            Log(LOG_E, @"Failed to create CSC parameters buffer");
-            return NO;
-        }
-        
-        // Replace old buffer with new one
-        _CscParamsBuffer = newCscParamsBuffer;
-
         _lastColorSpace = colorspace;
         _lastFullRange = fullRange;
     }
@@ -518,6 +534,80 @@ CFStringRef __currentColorSpace;
     // NSLog(@"layer.pixelFormat %lu", (unsigned long)layer.pixelFormat);
     
 
+    return YES;
+}
+
+// Matrix coefficients the stream was encoded with. Falls back to the
+// primaries-derived colorspace when the format description doesn't say.
+- (int)matrixColorspaceForFrame:(Frame *)frame {
+    CFDictionaryRef ext = [frame getFormatDescExtensions];
+    CFStringRef matrix = ext ? CFDictionaryGetValue(ext, kCVImageBufferYCbCrMatrixKey) : NULL;
+    if (matrix) {
+        if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
+            return COLORSPACE_REC_709;
+        } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+            return COLORSPACE_REC_2020;
+        } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+            return COLORSPACE_REC_601;
+        }
+    }
+    BOOL unused = NO;
+    return [self getFrameColorspaceAndRange:frame isFullRange:&unused];
+}
+
+// Recompute the shader's conversion constants when the frame's matrix, range,
+// bit depth, chroma siting or size changes. Range and depth come from the
+// decoded buffer itself.
+- (BOOL)updateCscParamsForFrame:(Frame *)frame {
+    CVPixelBufferRef pixelBuffer = frame.pixelBuffer;
+    struct VLPixelLayout layout;
+    if (!VLPixelLayoutForFormat(CVPixelBufferGetPixelFormatType(pixelBuffer), &layout)) {
+        // Unknown layouts are rejected by the texture setup below
+        return YES;
+    }
+
+    struct CscParams params = VLMakeCscParams([self matrixColorspaceForFrame:frame], layout);
+
+    // Subsampled directions only; 4:4:4 chroma is already on the luma grid
+    size_t lumaWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0);
+    size_t lumaHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+    if (CVPixelBufferGetPlaneCount(pixelBuffer) > 1 && lumaWidth > 0 && lumaHeight > 0) {
+        CFDictionaryRef ext = [frame getFormatDescExtensions];
+        CFStringRef location = ext ? CFDictionaryGetValue(ext, kCVImageBufferChromaLocationTopFieldKey) : NULL;
+        vector_float2 shift = VLChromaSitingShift(location);
+        if (CVPixelBufferGetWidthOfPlane(pixelBuffer, 1) < lumaWidth) {
+            params.chromaOffset.x = shift.x / (float)lumaWidth;
+        }
+        if (CVPixelBufferGetHeightOfPlane(pixelBuffer, 1) < lumaHeight) {
+            params.chromaOffset.y = shift.y / (float)lumaHeight;
+        }
+    }
+
+    if (_hasCscParams &&
+        simd_equal(params.matrix[0], _lastCscParams.matrix[0]) &&
+        simd_equal(params.matrix[1], _lastCscParams.matrix[1]) &&
+        simd_equal(params.matrix[2], _lastCscParams.matrix[2]) &&
+        simd_equal(params.offsets, _lastCscParams.offsets) &&
+        simd_equal(params.chromaOffset, _lastCscParams.chromaOffset)) {
+        return YES;
+    }
+
+    struct ParamBuffer paramBuffer;
+    memset(&paramBuffer, 0, sizeof(paramBuffer));
+    paramBuffer.cscParams = params;
+    // A fresh buffer each time: in-flight frames still reference the old one
+    id<MTLBuffer> newCscParamsBuffer = [_device newBufferWithBytes:&paramBuffer length:sizeof(paramBuffer) options:MTLResourceStorageModeShared];
+    if (!newCscParamsBuffer) {
+        Log(LOG_E, @"Failed to create CSC parameters buffer");
+        return NO;
+    }
+    _CscParamsBuffer = newCscParamsBuffer;
+    _lastCscParams = params;
+    _hasCscParams = YES;
+
+    Log(LOG_I, @"Video CSC: matrix %d, %d-bit %@ range, chroma offset (%.5f, %.5f)",
+        [self matrixColorspaceForFrame:frame], layout.bitDepth, layout.fullRange ? @"full" : @"limited",
+        params.chromaOffset.x, params.chromaOffset.y);
     return YES;
 }
 
@@ -586,26 +676,24 @@ CFStringRef __currentColorSpace;
     return YES;
 }
 
-// Build (or reuse) the render pipeline for a plane-count / framebuffer-format /
-// input-bit-depth combination. Shared by the first-frame path and the init-time
+// Build (or reuse) the render pipeline for a plane-count / framebuffer-format
+// combination. Input bit depth is not part of the key: the shaders take it
+// through the CSC constants. Shared by the first-frame path and the init-time
 // prewarm; @synchronized because the prewarm runs off the render thread.
 - (BOOL)ensureVideoPipelineForPlanes:(size_t)planes
                    framebufferFormat:(MTLPixelFormat)framebufferPixelFormat
-                        is10BitInput:(BOOL)is10BitInput
                       isPackedFormat:(BOOL)isPackedFormat {
     if (planes < 1 || planes > MAX_VIDEO_PLANES) {
         return NO;
     }
     @synchronized (self) {
         if (_videoPipelineState[planes] &&
-            _videoPipelinePixelFormat[planes] == framebufferPixelFormat &&
-            _videoPipelineIs10Bit[planes] == is10BitInput) {
+            _videoPipelinePixelFormat[planes] == framebufferPixelFormat) {
             return YES;
         }
         if (_videoPipelineState[planes]) {
-            Log(LOG_I, @"Recreating pipeline state for %zu planes due to format change: fb %lu -> %lu, 10bit %d -> %d",
-                planes, (unsigned long)_videoPipelinePixelFormat[planes], (unsigned long)framebufferPixelFormat,
-                _videoPipelineIs10Bit[planes], is10BitInput);
+            Log(LOG_I, @"Recreating pipeline state for %zu planes due to format change: fb %lu -> %lu",
+                planes, (unsigned long)_videoPipelinePixelFormat[planes], (unsigned long)framebufferPixelFormat);
         }
 
         if (!_defaultLibrary) {
@@ -618,13 +706,13 @@ CFStringRef __currentColorSpace;
             // BGRA/ARGB packed formats don't need color space conversion
             fragmentShaderName = @"ps_draw_bgra";
         } else if (planes == 2) {
-            fragmentShaderName = is10BitInput ? @"ps_draw_biplanar_10bit" : @"ps_draw_biplanar_8bit";
+            fragmentShaderName = @"ps_draw_biplanar";
         } else {
-            fragmentShaderName = is10BitInput ? @"ps_draw_triplanar_10bit" : @"ps_draw_triplanar_8bit";
+            fragmentShaderName = @"ps_draw_triplanar";
         }
 
-        Log(LOG_I, @"Creating Metal pipeline state: planes %zu, 10bit %d, shader %@, framebuffer format %lu",
-            planes, is10BitInput, fragmentShaderName, (unsigned long)framebufferPixelFormat);
+        Log(LOG_I, @"Creating Metal pipeline state: planes %zu, shader %@, framebuffer format %lu",
+            planes, fragmentShaderName, (unsigned long)framebufferPixelFormat);
 
         MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
         pipelineDesc.colorAttachments[0].pixelFormat = framebufferPixelFormat;
@@ -646,7 +734,6 @@ CFStringRef __currentColorSpace;
         }
 
         _videoPipelinePixelFormat[planes] = framebufferPixelFormat;
-        _videoPipelineIs10Bit[planes] = is10BitInput;
         return YES;
     }
 }
@@ -673,6 +760,10 @@ CFStringRef __currentColorSpace;
 
         if (!frame.pixelBuffer) {
             Log(LOG_W, @"Frame pixelBuffer is NULL, skipping render");
+            return NO;
+        }
+
+        if (![self updateCscParamsForFrame:frame]) {
             return NO;
         }
 
@@ -711,18 +802,11 @@ CFStringRef __currentColorSpace;
         // Get the framebuffer pixel format for pipeline creation
         MTLPixelFormat framebufferPixelFormat = drawable.texture.pixelFormat;
 
-        // Determine if this is 10-bit based on the input CVPixelBuffer format, not the output framebuffer format
-        BOOL is10BitInput = (pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
-                             pixelFormatType == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
-                             pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                             pixelFormatType == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange);
-
         // Usually a no-op: the pipeline for this combination was prewarmed
         // during init, so the first frame doesn't stall on shader-library
         // load + PSO compilation.
         if (![self ensureVideoPipelineForPlanes:planes
                               framebufferFormat:framebufferPixelFormat
-                                   is10BitInput:is10BitInput
                                  isPackedFormat:isPackedFormat]) {
             return NO;
         }

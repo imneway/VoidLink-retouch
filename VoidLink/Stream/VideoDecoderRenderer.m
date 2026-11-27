@@ -51,6 +51,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     CMVideoFormatDescriptionRef _formatDesc;
     CMVideoFormatDescriptionRef _formatDescImageBuffer;
     VTDecompressionSessionRef _decompressionSession;
+    OSType _decoderPixelFormat; // output layout the session was created with
 
     CADisplayLink *_displayLink;
     FrameQueue *_frameQueue;
@@ -288,6 +289,35 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     }
 }
 
+// The decoder's native layout for the active stream: its own bit depth and
+// range. Always requesting 10-bit full range made VideoToolbox convert every
+// 8-bit frame, and range-convert limited-range streams.
+- (OSType)nativeDecoderPixelFormat {
+    BOOL tenBit = (self->_videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0;
+    BOOL fullRange = NO;
+    if (_formatDesc != NULL) {
+        // Boolean or number: both spellings exist in format descriptions
+        CFTypeRef fullRangeRef = CMFormatDescriptionGetExtension(_formatDesc, kCMFormatDescriptionExtension_FullRangeVideo);
+        if (fullRangeRef != NULL) {
+            if (CFGetTypeID(fullRangeRef) == CFBooleanGetTypeID()) {
+                fullRange = CFBooleanGetValue(fullRangeRef);
+            } else if (CFGetTypeID(fullRangeRef) == CFNumberGetTypeID()) {
+                fullRange = [(__bridge NSNumber *)fullRangeRef boolValue];
+            }
+        }
+    }
+    if (self->_videoFormat & VIDEO_FORMAT_MASK_YUV444) {
+        if (tenBit) {
+            return fullRange ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange : kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+        }
+        return fullRange ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+    }
+    if (tenBit) {
+        return fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    }
+    return fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
 - (void)setupDecompressionSession {
 #if TARGET_OS_SIMULATOR
     NSNumber *pixelFormat = @(kCVPixelFormatType_32BGRA);
@@ -298,13 +328,11 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         },
     } mutableCopy];
 #else
-    NSNumber *pixelFormat = nil;
-    if (self->_videoFormat & VIDEO_FORMAT_MASK_YUV444) {
-        pixelFormat = @(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange);
-    }
-    else {
-        pixelFormat = @(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
-    }
+    OSType nativeFormat = [self nativeDecoderPixelFormat];
+    self->_decoderPixelFormat = nativeFormat;
+    Log(LOG_I, @"Decoder output pixel format: %c%c%c%c",
+        (char)(nativeFormat >> 24), (char)(nativeFormat >> 16), (char)(nativeFormat >> 8), (char)nativeFormat);
+    NSNumber *pixelFormat = @(nativeFormat);
     NSMutableDictionary *destinationPixelBufferAttributes = [@{
         (id)kCVPixelBufferPixelFormatTypeKey : pixelFormat
     } mutableCopy];
@@ -701,7 +729,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 
     Log(LOG_I, @"AV1 video range: %@", seqHeader->color_config.color_range == 1 ? @"full" : @"limited");
-    SET_EXTENSION(kCMFormatDescriptionExtension_FullRangeVideo, @(seqHeader->color_config.color_range == 1));
+    // A real boolean: @(a == b) boxes an int, which readers that expect a
+    // CFBoolean (including the renderer's range check) took for "limited".
+    SET_EXTENSION(kCMFormatDescriptionExtension_FullRangeVideo, seqHeader->color_config.color_range == 1 ? @YES : @NO);
 
     // Progressive content
     SET_EXTENSION(kCMFormatDescriptionExtension_FieldCount, @(1));
@@ -1044,6 +1074,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             Log(LOG_W, @"Decompression session can't accept current format, recreating");
             needsNewSession = YES;
         }
+
+#if !TARGET_OS_SIMULATOR
+        // A session can accept a format description whose range differs from
+        // the one it was built for; it would then keep converting every frame
+        // to the old layout.
+        if (!needsNewSession && [self nativeDecoderPixelFormat] != _decoderPixelFormat) {
+            Log(LOG_I, @"Stream range changed, recreating decompression session");
+            needsNewSession = YES;
+        }
+#endif
 
         if (needsNewSession) {
             [self setupDecompressionSession];

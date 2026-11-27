@@ -2491,6 +2491,7 @@ BOOL isCustomResolution(int resolutionSelected) {
 
     [self.framerateSelector setSelectedSegmentIndex:framerate];
     [self.framerateSelector addTarget:self action:@selector(updateBitrate) forControlEvents:UIControlEventValueChanged];
+    [self.yuv444Switch addTarget:self action:@selector(updateBitrate) forControlEvents:UIControlEventValueChanged];
     [self.bitrateSlider setMinimumValue:0];
     [self.bitrateSlider setMaximumValue:(sizeof(bitrateTable) / sizeof(*bitrateTable)) - 1];
     [self.bitrateSlider setValue:[self getSliderValueForBitrate:_bitrate] animated:YES];
@@ -3212,6 +3213,12 @@ BOOL isCustomResolution(int resolutionSelected) {
             resolutionFactor = resTable[i-1].factor;
             break;
         }
+    }
+
+    // 4:4:4 carries twice the raw samples of 4:2:0; Moonlight Qt doubles the
+    // default for it, and without that the stream is visibly starved.
+    if (self.yuv444Switch.isOn) {
+        resolutionFactor *= 2;
     }
 
     defaultBitrate = round(resolutionFactor * frameRateFactor) * 1000;

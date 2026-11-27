@@ -146,6 +146,8 @@ static BOOL PlanesForBuffer(CVPixelBufferRef pb, YUVPlanes *out) {
     switch (fmt) {
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:  bps = 1; full = NO;  break;
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:   bps = 1; full = YES; break;
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:  bps = 1; full = NO;  sx = 0; sy = 0; break;
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:   bps = 1; full = YES; sx = 0; sy = 0; break;
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: bps = 2; full = NO;  break;
         case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:  bps = 2; full = YES; break;
         case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange: bps = 2; full = NO;  sy = 0; break;

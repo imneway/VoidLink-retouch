@@ -17,10 +17,12 @@ struct Vertex
     float2 texCoords;
 };
 
+// Must match the layout in Shaders.metal / MetalVideoRenderer.m.
 struct CscParams
 {
     float3 matrix[3];
     float3 offsets;
+    float2 chromaOffset;
 };
 
 // PQ (SMPTE ST 2084) constants for inverse EOTF
@@ -78,21 +80,11 @@ fragment float4 yuvToLinear(Vertex v [[ stage_in ]],
                             texture2d<float> luminancePlane [[ texture(0) ]],
                             texture2d<float> chrominancePlane [[ texture(1) ]])
 {
-    // 1. Sample the textures to get the raw float value from the GPU hardware.
-    float3 yuv_hardware_normalized = float3(luminancePlane.sample(s, v.texCoords).r,
-                                          chrominancePlane.sample(s, v.texCoords).rg);
-
-    // 2. Reverse the hardware normalization to get back to the approximate 10-bit integer value.
-    // This reverses the server's (v_10bit << 6) and the hardware's (/ 65535.0) operations.
-    float y_10bit = (yuv_hardware_normalized.r * 65535.0) / 64.0;
-    float2 uv_10bit = (yuv_hardware_normalized.gb * 65535.0) / 64.0;
-
-    // 3. Re-normalize the 10-bit value using the correct 1023.0 divisor that the CSC constants expect.
-    float3 yuv_corrected;
-    yuv_corrected.r = y_10bit / 1023.0;
-    yuv_corrected.gb = uv_10bit / 1023.0;
-
-    // 4. Use this perfectly scaled YUV value for the color conversion.
+    // The CSC constants carry the sample -> code value scale for the plane's
+    // bit depth, so the samples are used as-is.
+    float2 chromaCoords = v.texCoords + cscParams.chromaOffset;
+    float3 yuv_corrected = float3(luminancePlane.sample(s, v.texCoords).r,
+                                  chrominancePlane.sample(s, chromaCoords).rg);
     yuv_corrected -= cscParams.offsets;
 
     float3 rgb;

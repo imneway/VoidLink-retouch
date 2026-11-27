@@ -204,6 +204,7 @@ static BOOL PixelFormatIsFullRange(OSType fmt) {
     switch (fmt) {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
         case kCVPixelFormatType_420YpCbCr8PlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
         case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
         case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange:
         case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
