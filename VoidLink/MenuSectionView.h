@@ -47,6 +47,8 @@ extern const CGFloat MenuSectionRowInset;
 // 44pt minimum height, a 16pt leading indent for dependent rows, controls
 // centered in single-line rows. Safe to call repeatedly.
 + (void)styleRow:(UIStackView *)row indented:(BOOL)indented;
+// Sizes a trailing UISwitch to itself and pushes it to the row's edge.
++ (void)pinSwitchToTrailingEdgeInRow:(UIStackView *)row;
 // Shows a hairline above every visible row except the first one in `container`.
 + (void)refreshSeparatorsInStack:(UIStackView *)container;
 

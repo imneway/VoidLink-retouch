@@ -3467,6 +3467,12 @@ BOOL isCustomResolution(int resolutionSelected) {
             switchControl.onTintColor = [ThemeManager sidebarAccent];
             switchControl.backgroundColor = [ThemeManager sidebarControlFill]; // off-state track
             switchControl.layer.cornerRadius = switchControl.intrinsicContentSize.height / 2;
+            // Also covers switch rows nested inside a row (custom resolution),
+            // which styleRow never sees.
+            UIStackView *parent = (UIStackView *)switchControl.superview;
+            if ([parent isKindOfClass:[UIStackView class]] && parent.axis == UILayoutConstraintAxisHorizontal) {
+                [MenuSectionView pinSwitchToTrailingEdgeInRow:parent];
+            }
             continue;
         }
         if ([subview isKindOfClass:[UIControl class]]) continue;

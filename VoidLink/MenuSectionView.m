@@ -167,7 +167,10 @@ static NSString *const MenuSectionRowMinHeightIdentifier = @"rowMinHeight";
     [NSLayoutConstraint deactivateConstraints:fixedWidths];
     row.layoutMarginsRelativeArrangement = YES;
     row.layoutMargins = UIEdgeInsetsMake(MenuSectionRowVerticalPadding, indented ? MenuSectionRowInset : 0, MenuSectionRowVerticalPadding, 0);
-    if (row.axis == UILayoutConstraintAxisHorizontal) row.alignment = UIStackViewAlignmentCenter;
+    if (row.axis == UILayoutConstraintAxisHorizontal) {
+        row.alignment = UIStackViewAlignmentCenter;
+        [self pinSwitchToTrailingEdgeInRow:row];
+    }
 
     BOOL hasMinHeight = NO;
     for (NSLayoutConstraint *constraint in row.constraints) {
@@ -181,6 +184,62 @@ static NSString *const MenuSectionRowMinHeightIdentifier = @"rowMinHeight";
         minHeight.active = YES;
     }
     [self separatorForRow:row];
+}
+
+// Storyboard switch rows give both the label and the switch fixed widths
+// (130pt). A UISwitch draws at its intrinsic size from the leading edge, so
+// the switch sat mid-row, and the off-track fill (backgroundColor) spread
+// across the whole 130pt frame as a slider-like capsule. Size the switch to
+// itself and let the label take the slack, pushing the switch to the edge.
++ (void)pinSwitchToTrailingEdgeInRow:(UIStackView *)row {
+    UIView *last = row.arrangedSubviews.lastObject;
+    if (![last isKindOfClass:[UISwitch class]]) return;
+
+    for (UIView *view in row.arrangedSubviews) {
+        NSMutableArray<NSLayoutConstraint *> *widths = [NSMutableArray array];
+        for (NSLayoutConstraint *constraint in view.constraints) {
+            if (constraint.firstItem == view && constraint.firstAttribute == NSLayoutAttributeWidth
+                && constraint.secondItem == nil && constraint.active
+                && ![constraint.identifier isEqualToString:@"VLSwitchWidth"]) [widths addObject:constraint];
+        }
+        [NSLayoutConstraint deactivateConstraints:widths];
+        if (view != last) {
+            [view setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+            [view setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        }
+    }
+    [last setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [last setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    // Hugging alone wasn't enough on device: opened from the main screen the
+    // label collapsed and the switch stretched across the row, while the same
+    // rows were fine during streaming (likely an unusable intrinsic width on
+    // the switch; not confirmed). Pin the stock switch width.
+    BOOL pinned = NO;
+    for (NSLayoutConstraint *constraint in last.constraints) {
+        if ([constraint.identifier isEqualToString:@"VLSwitchWidth"]) { constraint.active = YES; pinned = YES; break; }
+    }
+    if (!pinned) {
+        NSLayoutConstraint *width = [last.widthAnchor constraintEqualToConstant:[self systemSwitchWidth]];
+        width.identifier = @"VLSwitchWidth";
+        width.active = YES;
+    }
+    row.distribution = UIStackViewDistributionFill;
+}
+
+// Width of a stock UISwitch, measured once from a fresh instance (whose size
+// the system sets) rather than from a laid-out one that may have been
+// stretched.
++ (CGFloat)systemSwitchWidth {
+    static CGFloat width = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UISwitch *probe = [[UISwitch alloc] initWithFrame:CGRectZero];
+        // UIKit documents sizeThatFits: as the standard switch size
+        width = [probe sizeThatFits:CGSizeZero].width;
+        if (width <= 0) width = probe.frame.size.width;
+        if (width <= 0) width = 51;
+    });
+    return width;
 }
 
 + (UIView *)separatorForRow:(UIStackView *)row {
