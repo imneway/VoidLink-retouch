@@ -173,5 +173,7 @@
 - (void)updateTheme;
 - (void)hideDynamicLabelsWhenOverlapped:(UIView* )view;
 - (void)setHidden:(BOOL)hidden forStack:(UIStackView* )stack;
+// Mid-stream the ratio row follows the stream (Auto / 16:9 / Full for the game on top).
+- (void)refreshScreenRatioSelector;
 
 @end

@@ -30,6 +30,8 @@ extern NSNotificationName const GameAspectMemoryDidClearNotification;
 // The user's ratio choice for this process: @YES = 16:9, @NO = FULL, nil = none.
 - (nullable NSNumber *)manualFitsForProcess:(NSString *)process;
 - (void)setManualFits:(BOOL)fits forProcess:(NSString *)process;
+// Back to auto for this process: drops the user's choice, keeps what was learned.
+- (void)clearManualFitsForProcess:(NSString *)process;
 
 // One sustained sighting of content in the bar area. Sightings closer than
 // the minimum spacing to the previous one are ignored. Returns YES when this

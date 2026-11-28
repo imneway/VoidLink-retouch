@@ -1226,6 +1226,11 @@ static NSMutableSet* hostList;
     // Enable frame pacing mode selector only if not in stream view AND not in performance mode
     BOOL shouldEnableFramePacing = !_settingsExpandedInStreamView && (settingsViewController.renderingBackendSelector.selectedSegmentIndex != RENDER_METAL);
     [settingsViewController.framePacingModeSelector setEnabled:shouldEnableFramePacing];
+    [settingsViewController refreshScreenRatioSelector];
+}
+
+- (StreamFrameViewController *)streamFrameViewControllerInStream {
+    return _settingsExpandedInStreamView ? streamFrameViewController : nil;
 }
 
 - (void)revealController:(SWRevealViewController *)revealController didMoveToPosition:(FrontViewPosition)position {

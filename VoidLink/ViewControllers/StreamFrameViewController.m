@@ -2721,26 +2721,71 @@ static const NSTimeInterval kAgentParkSettle = 0.2;
 }
 
 - (void)toggleSnapRatio {
-    NSInteger mode = [self snap_effectiveRatioMode] == 0 ? 1 : 0;
-    if (_oscAutoDetectApplicable && [self aspect_hasGameProcess]) {
+    [self setRatioChoice:([self snap_effectiveRatioMode] == 0) ? StreamRatioChoiceFull : StreamRatioChoiceSixteenNine];
+}
+
+// The ratio button and the sidebar share these. The full-display state hides
+// the ratio button, so the sidebar (always reachable) is where a remembered
+// choice gets undone: Auto drops it.
+- (BOOL)ratioChoiceOffersAuto {
+    return _oscAutoDetectApplicable;
+}
+
+- (NSString *)ratioChoiceGame {
+    return (_oscAutoDetectApplicable && [self aspect_hasGameProcess]) ? _hostGameProcess : nil;
+}
+
+- (StreamRatioChoice)ratioChoice {
+    if (!_oscAutoDetectApplicable) {
+        return _settings.snapScreenRatioMode.integerValue == 0 ? StreamRatioChoiceSixteenNine : StreamRatioChoiceFull;
+    }
+    NSString *game = [self ratioChoiceGame];
+    if (game) {
+        NSNumber *manual = [[GameAspectMemory shared] manualFitsForProcess:game];
+        if (!manual) return StreamRatioChoiceAuto;
+        return manual.boolValue ? StreamRatioChoiceSixteenNine : StreamRatioChoiceFull;
+    }
+    switch (_snapRatioOverride) {
+        case SnapRatioOverrideSixteenNine: return StreamRatioChoiceSixteenNine;
+        case SnapRatioOverrideFull: return StreamRatioChoiceFull;
+        default: return StreamRatioChoiceAuto;
+    }
+}
+
+- (void)setRatioChoice:(StreamRatioChoice)choice {
+    NSString *game = [self ratioChoiceGame];
+    if (game) {
         // Remembered for this game: a learned or detected ratio never
-        // overrides it again (sidebar: clear learned screen ratios).
-        [[GameAspectMemory shared] setManualFits:(mode == 0) forProcess:_hostGameProcess];
-        Log(LOG_I, @"[Aspect] %@: ratio set to %@ by hand, remembered", _hostGameProcess, mode == 0 ? @"16:9" : @"FULL");
+        // overrides it again, until Auto drops it.
+        GameAspectMemory *memory = [GameAspectMemory shared];
+        if (choice == StreamRatioChoiceAuto) [memory clearManualFitsForProcess:game];
+        else [memory setManualFits:(choice == StreamRatioChoiceSixteenNine) forProcess:game];
+        Log(LOG_I, @"[Aspect] %@: ratio set to %@ by hand%@", game,
+            choice == StreamRatioChoiceAuto ? @"AUTO" : (choice == StreamRatioChoiceSixteenNine ? @"16:9" : @"FULL"),
+            choice == StreamRatioChoiceAuto ? @"" : @", remembered");
         _snapRatioOverride = SnapRatioOverrideNone;
-        [self osc_applyContentClass:_oscDetectedContent fits:[self aspect_resolvedFits:_detectorFits] source:@"ratio button"];
+        [self osc_applyContentClass:_oscDetectedContent fits:[self aspect_resolvedFits:_detectorFits] source:@"ratio choice"];
         [self updateSnapRatioButton];
         return;
     }
     if (_oscAutoDetectApplicable) {
-        _snapRatioOverride = (mode == 0) ? SnapRatioOverrideSixteenNine : SnapRatioOverrideFull;
+        switch (choice) {
+            case StreamRatioChoiceSixteenNine: _snapRatioOverride = SnapRatioOverrideSixteenNine; break;
+            case StreamRatioChoiceFull: _snapRatioOverride = SnapRatioOverrideFull; break;
+            default: _snapRatioOverride = SnapRatioOverrideNone; break;
+        }
     } else {
+        NSInteger mode = (choice == StreamRatioChoiceFull) ? 1 : 0;
         // Persist to NSUserDefaults so侧栏也能读到
         [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"snapScreenRatioMode"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
         // 立即更新内存 settings
         _settings.snapScreenRatioMode = [NSNumber numberWithInteger:mode];
     }
+    [self applySnapToTopAnimated:YES];
+}
+
+- (void)snapToTopSettingChanged {
+    _settings.snapScreenToTop = [[NSUserDefaults standardUserDefaults] boolForKey:@"snapScreenToTop"];
     [self applySnapToTopAnimated:YES];
 }
 

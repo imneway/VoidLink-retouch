@@ -26,6 +26,7 @@
 #import "LocalizationHelper.h"
 #import "StreamView.h"
 #import "GameAspectMemory.h"
+#import "StreamFrameViewController.h"
 #import "StreamGestureBindings.h"
 #import "OSCAnchorOverlay.h"
 
@@ -126,6 +127,8 @@ static void *VLSegmentPullDownKVOContext = &VLSegmentPullDownKVOContext;
 @end
 
 @implementation SettingsViewController {
+    BOOL _screenRatioScoped;           // ratio row edits the live stream's choice (Auto / 16:9 / Full)
+    NSString *_screenRatioBaseTitle;
     UISwitch *_streamTouchBlockSwitch;
     UIStackView *_streamTouchBlockStack;
     UIStackView *_modeSwitchCornerStack;
@@ -2553,6 +2556,7 @@ BOOL isCustomResolution(int resolutionSelected) {
         [self.screenRatioSelector setSelectedSegmentIndex:ratioMode];
         [self.screenRatioSelector addTarget:self action:@selector(screenRatioChanged:) forControlEvents:UIControlEventValueChanged];
         [self.screenRatioStack setHidden:!snapEnabled];
+        [self refreshScreenRatioSelector];
     }
     if (videoSection) {
         [self refreshSettingsLayout];
@@ -3540,12 +3544,73 @@ BOOL isCustomResolution(int resolutionSelected) {
         [self refreshSettingsLayout];
     }
     [[NSNotificationCenter defaultCenter] postNotificationName:@"ScreenChanged" object:self];
+    [[self.mainFrameViewController streamFrameViewControllerInStream] snapToTopSettingChanged];
+}
+
+// Scoped segment order: Auto, 16:9, Full. Unscoped: 16:9, Full (the
+// persisted snapScreenRatioMode index).
+static StreamRatioChoice VLScopedRatioChoiceForIndex(NSInteger index) {
+    switch (index) {
+        case 1: return StreamRatioChoiceSixteenNine;
+        case 2: return StreamRatioChoiceFull;
+        default: return StreamRatioChoiceAuto;
+    }
+}
+
+static NSInteger VLScopedRatioIndexForChoice(StreamRatioChoice choice) {
+    switch (choice) {
+        case StreamRatioChoiceSixteenNine: return 1;
+        case StreamRatioChoiceFull: return 2;
+        default: return 0;
+    }
+}
+
+- (void)refreshScreenRatioSelector {
+    UISegmentedControl *selector = self.screenRatioSelector;
+    if (!selector) return;
+    StreamFrameViewController *stream = [self.mainFrameViewController streamFrameViewControllerInStream];
+    _screenRatioScoped = stream && [stream ratioChoiceOffersAuto];
+
+    NSString *full = [LocalizationHelper localizedStringForKey:@"Full Screen"];
+    NSArray<NSString *> *titles = _screenRatioScoped
+        ? @[[LocalizationHelper localizedStringForKey:@"Auto"], @"16:9", full]
+        : @[@"16:9", full];
+    if (selector.numberOfSegments != titles.count) {
+        [selector removeAllSegments];
+        for (NSUInteger i = 0; i < titles.count; i++) {
+            [selector insertSegmentWithTitle:titles[i] atIndex:i animated:NO];
+        }
+    } else {
+        for (NSUInteger i = 0; i < titles.count; i++) {
+            [selector setTitle:titles[i] forSegmentAtIndex:i];
+        }
+    }
+    selector.selectedSegmentIndex = _screenRatioScoped
+        ? VLScopedRatioIndexForChoice([stream ratioChoice])
+        : [[NSUserDefaults standardUserDefaults] integerForKey:@"snapScreenRatioMode"];
+
+    // The row title names the game the choice is remembered for.
+    UILabel *label = nil;
+    for (UIView *view in self.screenRatioStack.arrangedSubviews) {
+        if ([view isKindOfClass:[UILabel class]]) { label = (UILabel *)view; break; }
+    }
+    if (!label) return;
+    if (!_screenRatioBaseTitle) _screenRatioBaseTitle = label.text ?: @"";
+    NSString *game = _screenRatioScoped ? [stream ratioChoiceGame] : nil;
+    if ([game.pathExtension.lowercaseString isEqualToString:@"exe"]) game = game.stringByDeletingPathExtension;
+    label.text = game.length > 0 ? [NSString stringWithFormat:@"%@ · %@", _screenRatioBaseTitle, game] : _screenRatioBaseTitle;
 }
 
 - (IBAction)screenRatioChanged:(UISegmentedControl *)sender {
+    StreamFrameViewController *stream = [self.mainFrameViewController streamFrameViewControllerInStream];
+    if (_screenRatioScoped && stream) {
+        [stream setRatioChoice:VLScopedRatioChoiceForIndex(sender.selectedSegmentIndex)];
+        return;
+    }
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex forKey:@"snapScreenRatioMode"];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"ScreenChanged" object:self];
+    [stream setRatioChoice:(sender.selectedSegmentIndex == 1) ? StreamRatioChoiceFull : StreamRatioChoiceSixteenNine];
 }
 
 - (void) saveSettings {
@@ -3617,7 +3682,7 @@ BOOL isCustomResolution(int resolutionSelected) {
     if (self.snapScreenToTopSwitch) {
         [[NSUserDefaults standardUserDefaults] setBool:self.snapScreenToTopSwitch.isOn forKey:@"snapScreenToTop"];
     }
-    if (self.screenRatioSelector) {
+    if (self.screenRatioSelector && !_screenRatioScoped) {   // scoped: the stream owns that choice
         [[NSUserDefaults standardUserDefaults] setInteger:self.screenRatioSelector.selectedSegmentIndex forKey:@"snapScreenRatioMode"];
     }
     [[NSUserDefaults standardUserDefaults] synchronize];

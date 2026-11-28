@@ -90,6 +90,13 @@ static NSString *Key(NSString *process) {
     [self save];
 }
 
+- (void)clearManualFitsForProcess:(NSString *)process {
+    NSMutableDictionary *entry = [self entryFor:process create:NO];
+    if (!entry[kManualKey]) return;
+    [entry removeObjectForKey:kManualKey];
+    [self save];
+}
+
 - (BOOL)recordContentInBarsForProcess:(NSString *)process count:(NSUInteger *)count {
     NSMutableDictionary *entry = [self entryFor:process create:YES];
     if (!entry) return NO;

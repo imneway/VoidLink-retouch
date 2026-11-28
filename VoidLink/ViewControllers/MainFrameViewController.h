@@ -19,6 +19,8 @@
 #import "SWRevealViewController.h"
 #import "HostCollectionViewController.h"
 
+@class StreamFrameViewController;
+
 
 @interface MainFrameViewController : UICollectionViewController <DiscoveryCallback, PairCallback, AppCallback, AppAssetCallback, NSURLConnectionDelegate, SWRevealViewControllerDelegate, HostCardActionDelegate, AppViewUpdateLoopDelegate>
 
@@ -31,6 +33,8 @@
 
 
 -(void)expandSettingsView;
+// The stream behind the sidebar while it is open over a stream, else nil.
+- (StreamFrameViewController *)streamFrameViewControllerInStream;
 - (void)closeSettingViewAnimated:(BOOL)anaimated;
 - (void)reloadStreamConfig;
 - (bool)isIPhonePortrait;
