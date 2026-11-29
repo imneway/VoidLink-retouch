@@ -80,6 +80,9 @@ typedef NS_ENUM(NSInteger, ControllerDeviceBatteryState) {
 @property (nonatomic)                   float lastBatteryLevel;
 
 @property (nonatomic)                   BOOL reportedArrival;
+// ControllerSupport's arrival generation the arrival above was sent under
+// (one per stream connection); a flag from an older generation is stale.
+@property (nonatomic)                   NSUInteger arrivalGeneration;
 @property (nonatomic)                   VoidController* _Nullable mergedWithController;
 
 @property(nonatomic, strong) NSMutableSet* _Nullable motionTypes;

@@ -10,6 +10,7 @@
 #import "VoidController.h"
 
 @class OnScreenControls;
+@class ControllerSupport;
 
 // Host-input gate for the stream's exit wait (StreamFrameViewController holds the
 // stream up until the host agent has parked the emulator): while set, physical
@@ -24,6 +25,14 @@ FOUNDATION_EXPORT BOOL VLHostInputSuspended(void);
 - (void)gamepadPresenceChanged;
 - (void)mousePresenceChanged;
 - (void)streamExitRequested;
+// Main queue. YES once, per stream connection, when every pad VoidLink presents
+// (OSC pad when enabled, physical controllers) has announced its arrival on
+// this connection, no dirty-session reattach cycle is pending or mid-replug,
+// and a settle delay for Windows PnP has passed. Latched until the connection
+// ends (NO again from connectionEstablished / connectionTerminated / cleanup).
+// "Pause Emulator When Away" holds "active" until this says YES, so the
+// emulator is never resumed onto a missing or about-to-be-replugged pad.
+- (void)controllerSupport:(ControllerSupport *)controllerSupport gamepadsReadyChanged:(BOOL)ready;
 
 @end
 
@@ -66,6 +75,14 @@ extern NSString* const VoidGyroSettingsDidChangeNotification;
 
 -(id) initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate;
 -(void) connectionEstablished;
+// A new stream connection is about to start (before the StreamManager runs):
+// arrivals from the previous one are forgotten.
+-(void) connectionStarting;
+// The stream connection ended (terminated or failed). Readiness drops to NO,
+// and every pad must announce its arrival again on the next connection.
+-(void) connectionTerminated;
+// See -controllerSupport:gamepadsReadyChanged:. Main thread.
+@property (nonatomic, readonly) BOOL gamepadsReady;
 // lastAliveEpochSeconds: heartbeat timestamp (timeIntervalSince1970) of the
 // previous session's last confirmed-alive moment, or 0 if unknown. Used to
 // aim the reattach cycles right after the host's ~10s zombie-session window.

@@ -203,6 +203,7 @@ static NSString* VLTerminationHintForErrorCode(int errorCode) {
     NSTimeInterval _streamSessionBankedSeconds;   // streamed time before the current stretch
     CFTimeInterval _streamSessionActiveSince;     // monotonic start of the current stretch; 0 while away
     BOOL _streamSessionConnectionLive;            // connection up and not yet terminated
+    BOOL _streamGamepadsReady;                    // ControllerSupport: this connection's pads are up and settled
     NSDate *_streamSessionLastPersistDate;
 #if !TARGET_OS_TV
     UIPickerView *_streamCountdownDurationPicker;
@@ -321,7 +322,8 @@ static NSString* VLTerminationHintForErrorCode(int errorCode) {
     BOOL _oscManualVisibility;               // right-edge swipe used since the last real scene change
     HostStateClient *_hostStateClient;       // host agent link; outranks the pixel detector while live
     BOOL _hostAgentLive;
-    NSString *_emuSessionSent;               // last {"cmd":"session"} state sent on this agent link (nil: none yet)
+    NSString *_emuSessionSent;               // last {"cmd":"session"} sent on this agent link (nil: none yet):
+                                             // "away" | "active-hold" (active, resume:false) | "active" (resume:true) | "off"
     // Exit held until the agent acked the final "away" (see
     // returnToMainFrameAllowingBackgroundAutoResume:). While set, further exit
     // requests only fold into the one pending teardown.
@@ -3509,7 +3511,7 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
 // before (didEnterBackground followed by an immediate stop) is flushed too.
 - (void)hostAgent_stop {
     _hostStateClient.delegate = nil;
-    BOOL participating = [_emuSessionSent isEqualToString:@"active"] || [_emuSessionSent isEqualToString:@"away"];
+    BOOL participating = _emuSessionSent && ![_emuSessionSent isEqualToString:@"off"];
     if (_hostAgentLive && participating) {
         Log(LOG_I, @"[HostAgent] session -> away (closing the link)");
         [_hostStateClient stopAfterSendingCommand:@"session" arguments:@{@"state": @"away"}];
@@ -3550,23 +3552,47 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
 }
 
 // "Pause Emulator When Away": tell the agent whether the user is in the
-// stream. "active" needs the app in the foreground (active or merely inactive,
-// e.g. Control Center) and a live stream connection; background (home screen,
-// lock) or no stream (error alert, self-heal reconnect) is "away"; closing the
-// link sends a final "away" from hostAgent_stop. Turning the setting off sends
-// "off" once so the agent forgets this client; off from the start, nothing.
+// stream. The user is back ("active") with the app in the foreground (active
+// or merely inactive, e.g. Control Center) and a live stream connection. The
+// agent resumes the emulator on "active" — but an emulator woken before this
+// connection's virtual pad exists (or right before a dirty-session reattach
+// replugs it) shows "controller not connected". So "active" goes out in two
+// steps: "resume":false as soon as the user is back (the agent counts them
+// present: input from the stream is theirs, not someone at the PC, and the
+// come-back is decided), then "resume":true once ControllerSupport reports
+// this connection's gamepads ready (every presented pad announced, no reattach
+// pending, PnP settle passed), which releases the held resume. An older agent
+// ignores "resume" and resumes at the first "active", as before.
+// Background (home screen, lock) or no stream (error alert, self-heal
+// reconnect) is "away"; closing the link sends a final "away" from
+// hostAgent_stop. Turning the setting off sends "off" once so the agent
+// forgets this client; off from the start, nothing.
 - (void)emu_syncSession {
     if (!_hostStateClient || !_hostAgentLive) return;
     NSString *want;
     if (HostAgentEmulatorAutoPauseEnabled()) {
         BOOL background = [UIApplication sharedApplication].applicationState == UIApplicationStateBackground;
-        want = (!background && _streamSessionConnectionLive) ? @"active" : @"away";
+        if (background || !_streamSessionConnectionLive) {
+            want = @"away";
+        } else {
+            want = _streamGamepadsReady ? @"active" : @"active-hold";
+        }
     } else {
         want = (_emuSessionSent && ![_emuSessionSent isEqualToString:@"off"]) ? @"off" : nil;
     }
     if (!want || [want isEqualToString:_emuSessionSent]) return;
-    Log(LOG_I, @"[HostAgent] session -> %@", want);
-    [_hostStateClient sendCommand:@"session" arguments:@{@"state": want}];
+    NSDictionary *arguments;
+    if ([want isEqualToString:@"active-hold"]) {
+        Log(LOG_I, @"[HostAgent] session -> active, resume held until the gamepads are ready");
+        arguments = @{@"state": @"active", @"resume": @NO};
+    } else if ([want isEqualToString:@"active"]) {
+        Log(LOG_I, @"[HostAgent] gamepads ready -> session active (resume)");
+        arguments = @{@"state": @"active", @"resume": @YES};
+    } else {
+        Log(LOG_I, @"[HostAgent] session -> %@", want);
+        arguments = @{@"state": want};
+    }
+    [_hostStateClient sendCommand:@"session" arguments:arguments];
     _emuSessionSent = want;
 }
 
@@ -4030,6 +4056,10 @@ static const NSTimeInterval kLayoutSwitchFingerRetry = 0.5;
     if (_hasLeftStreamPage) return;
     if (_streamMan != nil) return;
     _hasConnectionStarted = NO;
+    // Before the connection's input stream can come up: a reconnect on this
+    // page must announce every pad again, and arrivals sent from here on
+    // belong to the new host session.
+    [_controllerSupport connectionStarting];
     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
                                             renderView:_streamVideoRenderView
                                    connectionCallbacks:self];
@@ -4492,7 +4522,7 @@ static const NSTimeInterval kHostAgentAwayAckTimeout = 1.5;
         Log(LOG_I, @"[HostAgent] exit already waiting for the agent's ack");
         return;
     }
-    BOOL participating = [_emuSessionSent isEqualToString:@"active"] || [_emuSessionSent isEqualToString:@"away"];
+    BOOL participating = _emuSessionSent && ![_emuSessionSent isEqualToString:@"off"];
     HostStateClient *client = _hostStateClient;
     BOOL wantWait = awaitAgent && client && _hostAgentLive && participating && client.lastState.protocolVersion >= 2;
     if (wantWait) {
@@ -4566,6 +4596,7 @@ static const NSTimeInterval kHostAgentAwayAckTimeout = 1.5;
     VLSetHostInputSuspended(NO);
     [self resetFinishedStreamCountdownToIdleIfNeeded];
     _streamSessionConnectionLive = NO;
+    _streamGamepadsReady = NO;
     [self endStreamSessionActivity];
 
     // Reset display mode back to default
@@ -5157,7 +5188,11 @@ static const NSTimeInterval kHostAgentAwayAckTimeout = 1.5;
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_hasConnectionStarted = YES;
         self->_streamSessionConnectionLive = YES;
-        [self emu_syncSession];              // a stream is up again: the user is back in it
+        // A new connection's pads don't exist on the host yet: "active" waits
+        // for ControllerSupport's gamepadsReady (connectionEstablished below
+        // starts the count). Until then this keeps "away".
+        self->_streamGamepadsReady = NO;
+        [self emu_syncSession];              // a stream is up again: active (resume held until its gamepads are ready)
         [self beginStreamSessionActivity];
         self->_audioFollowSession = self.streamConfig.playAudioOnPC && VLAudioFollowsModeEnabled();
         self->_audioManual = AudioOutputAuto;
@@ -5274,6 +5309,8 @@ static const NSTimeInterval kHostAgentAwayAckTimeout = 1.5;
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [self resetFinishedStreamCountdownToIdleIfNeeded];
         self->_streamSessionConnectionLive = NO;
+        self->_streamGamepadsReady = NO;
+        [self->_controllerSupport connectionTerminated];
         [self emu_syncSession];              // no stream (error alert, self-heal): the user can't be playing
         [self endStreamSessionActivity];
         
@@ -5403,6 +5440,8 @@ static const NSTimeInterval kHostAgentAwayAckTimeout = 1.5;
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [self resetFinishedStreamCountdownToIdleIfNeeded];
         self->_streamSessionConnectionLive = NO;
+        self->_streamGamepadsReady = NO;
+        [self->_controllerSupport connectionTerminated];
         [self emu_syncSession];              // no stream (error alert, self-heal): the user can't be playing
         [self endStreamSessionActivity];
         
@@ -5573,6 +5612,14 @@ static const NSTimeInterval kHostAgentAwayAckTimeout = 1.5;
     // Decoded 4K frames retained in already-consumed FrameQueue slots are the
     // biggest recreatable allocation we hold (up to ~15 IOSurface buffers).
     [[FrameQueue sharedInstance] purgeStaleSlots];
+}
+
+- (void)controllerSupport:(ControllerSupport *)controllerSupport gamepadsReadyChanged:(BOOL)ready {
+    if (controllerSupport != _controllerSupport) return;   // a leaked previous pair
+    if (_streamGamepadsReady == ready) return;
+    _streamGamepadsReady = ready;
+    NSLog(@"[InputDiag] gamepads %@ (stream live=%d)", ready ? @"ready" : @"not ready", _streamSessionConnectionLive);
+    [self emu_syncSession];
 }
 
 - (void)gamepadPresenceChanged {

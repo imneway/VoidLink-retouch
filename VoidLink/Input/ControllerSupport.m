@@ -97,6 +97,27 @@ static const uint32_t PHYSICAL_COMBO_TAP_HOLD_MS = 50;
     // would make the host legacy-allocate an empty-metadata pad and then
     // reject our arrival. Set/cleared on main; read racily elsewhere (benign).
     BOOL _reattachHoldSends;
+    // Gamepad readiness for the host agent's "session active" (see
+    // -controllerSupport:gamepadsReadyChanged:). Main thread only.
+    // _streamConnectionLive: between connectionEstablished and
+    // connectionTerminated/cleanup. _streamConnectionGeneration: bumped per
+    // connection, orphans the previous connection's delayed readiness blocks.
+    // _gamepadsReadySettleToken: bumped to cancel a running settle delay.
+    BOOL _streamConnectionLive;
+    NSUInteger _streamConnectionGeneration;
+    BOOL _gamepadsReadySettling;
+    NSUInteger _gamepadsReadySettleToken;
+    BOOL _gamepadsReadyEvalQueued;
+    BOOL _gamepadsReadyRetryQueued;
+    NSUInteger _gamepadsReadyRetryGeneration;   // connection the queued retry belongs to
+    NSSet<VoidController*>* _gamepadsReadySettlePads;   // pads the running settle counts
+    NSString* _gamepadsReadyLastBlocker;
+    // Arrival generation: bumped whenever a connection ends or a new one is
+    // about to start; every successful arrival is tagged with it. A
+    // reportedArrival from an older generation belongs to a dead host
+    // session. Main thread writes; read on the input path (benign race:
+    // bumps only happen while no connection is up).
+    NSUInteger _arrivalGeneration;
     bool _swapABButtons;
     bool _swapXYButtons;
     int _gyroMode;
@@ -1650,6 +1671,8 @@ static NSInteger sAliveControllerSupportCount = 0;
     
     // Remember that we've reported arrival already
     voidController.reportedArrival = YES;
+    voidController.arrivalGeneration = _arrivalGeneration;
+    [self gamepadsReady_setNeedsEvaluation];   // may be the last pad the agent's "active" waits for
     return YES;
 }
 
@@ -2380,6 +2403,7 @@ static NSInteger sAliveControllerSupportCount = 0;
     }
     
     [self updateFinished:_oscController];
+    [self gamepadsReady_setNeedsEvaluation];   // OSC may have just been enabled; cycles re-armed
 }
 
 -(id)initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate
@@ -2447,6 +2471,7 @@ static NSInteger sAliveControllerSupportCount = 0;
             
             // Notify the delegate
             [self->_delegate gamepadPresenceChanged];
+            [self gamepadsReady_setNeedsEvaluation];   // one more pad to wait for (until ready is latched)
         }
 }];
     
@@ -2503,6 +2528,7 @@ static NSInteger sAliveControllerSupportCount = 0;
             
             // Notify the delegate
             [self->_delegate gamepadPresenceChanged];
+            [self gamepadsReady_setNeedsEvaluation];   // one pad fewer to wait for
         }
     }];
     
@@ -2630,6 +2656,23 @@ static NSInteger sAliveControllerSupportCount = 0;
 
 
 -(void)connectionEstablished {
+    // A new connection is a new host session: none of our pads exist there
+    // yet. Readiness starts over (and is reported NO right away, so a stale
+    // YES from a previous connection can't release "active" early).
+    _streamConnectionGeneration++;
+    _streamConnectionLive = YES;
+    _gamepadsReadySettling = NO;
+    _gamepadsReadySettleToken++;
+    _gamepadsReadyLastBlocker = nil;
+    [self gamepadsReady_report:NO force:YES];
+    // Arrivals from a dead connection were cleared when it ended
+    // (connectionTerminated / connectionStarting). Belt and braces for a path
+    // that skipped both: drop only flags from an older generation. An arrival
+    // that already went out on THIS connection (the input stream is up before
+    // connectionStarted, so a gyro tick or a held stick can send it first) is
+    // current and kept — clearing it would resend an arrival the host rejects.
+    [self resetStaleArrivalsKeepingGeneration:YES];
+
     for (VoidController* voidController in _voidControllers.allValues) {
         [self updateFinished:voidController];
     }
@@ -2647,6 +2690,261 @@ static NSInteger sAliveControllerSupportCount = 0;
 
         [self applyGyroModeSetting];
     });
+
+    // Evaluated async: the dirty-session reattach schedule (if any) is set
+    // right after this call in the same main-queue block, and must be seen.
+    [self gamepadsReady_setNeedsEvaluation];
+
+    // Last resort: never hold the emulator paused forever. The longest
+    // reattach schedule ends ~27.4s in (aimed first cycle capped at 15s,
+    // +12s third cycle, +0.4s re-arrival); 35s leaves the settle and a
+    // margin on top. Past that, a pad that still can't announce itself
+    // isn't worth a stuck emulator.
+    NSUInteger generation = _streamConnectionGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_streamConnectionGeneration != generation ||
+            !strongSelf->_streamConnectionLive || strongSelf->_gamepadsReady) {
+            return;
+        }
+        NSLog(@"[InputDiag] gamepads still not ready 35s after connect (%@) — reporting ready anyway",
+              [strongSelf gamepadsReady_blockerWithPad:NULL] ?: @"settling");
+        strongSelf->_gamepadsReadySettling = NO;
+        strongSelf->_gamepadsReadySettleToken++;
+        [strongSelf gamepadsReady_report:YES force:NO];
+    });
+}
+
+// Clears reportedArrival (and the battery polling that came with it) so the
+// next arrival is sent again. keepCurrent: only flags from an older arrival
+// generation; otherwise all of them. Main thread.
+-(void) resetStaleArrivalsKeepingGeneration:(BOOL)keepCurrent
+{
+    NSMutableArray<VoidController*>* pads = [NSMutableArray arrayWithArray:_voidControllers.allValues];
+    if (_oscController) [pads addObject:_oscController];
+    for (VoidController* voidController in pads) {
+        @synchronized(voidController) {
+            if (!voidController.reportedArrival) continue;
+            if (keepCurrent && voidController.arrivalGeneration == _arrivalGeneration) continue;
+            [self resetArrivalForController:voidController];
+        }
+    }
+}
+
+// Caller holds @synchronized(voidController).
+-(void) resetArrivalForController:(VoidController*)voidController
+{
+    [self cleanupControllerBattery:voidController];
+    voidController.batteryTimer = nil;
+    voidController.reportedArrival = NO;
+    // Sentinel level: the next battery poll differs from it and so reports
+    // the initial state to the (new) host session.
+    voidController.lastBatteryLevel = -1.0f;
+}
+
+// A new stream connection is about to start: none of our pads exist in the
+// coming host session. Called before the StreamManager runs, so every arrival
+// sent from here on is tagged with the new generation.
+-(void) connectionStarting
+{
+    _arrivalGeneration++;
+    [self resetStaleArrivalsKeepingGeneration:NO];
+}
+
+-(void) connectionTerminated
+{
+    // The host session is gone, and its pads with it: whatever arrives next
+    // must announce itself again. Done here (not at the next
+    // connectionEstablished) because the next connection's input stream is
+    // up before connectionStarted — an updateFinished in that window would
+    // otherwise send a full-mask event with no arrival, the host would
+    // legacy-allocate a metadata-less pad, and the later arrival be rejected.
+    _arrivalGeneration++;
+    [self resetStaleArrivalsKeepingGeneration:NO];
+    if (!_streamConnectionLive && !_gamepadsReady) return;
+    NSLog(@"[InputDiag] stream connection ended — gamepads not ready");
+    _streamConnectionLive = NO;
+    _gamepadsReadySettling = NO;
+    _gamepadsReadySettleToken++;
+    _gamepadsReadyLastBlocker = nil;
+    [self gamepadsReady_report:NO force:NO];
+}
+
+// MARK: - Gamepad readiness (host agent "session active")
+//
+// The host agent resumes a paused emulator the moment it hears "active" (it
+// refocuses the emulator window). If the emulator wakes up before this
+// connection's virtual pads exist on the host — or right before a
+// dirty-session reattach yanks them for a replug — it sees no controller /
+// REMOVED and Ryujinx pops its "controller not connected" applet. So
+// readiness requires, in order:
+//   1. a live stream connection on this (authority) instance;
+//   2. if there is any pad to present (OSC pad when _oscEnabled, physical
+//      controllers): no reattach cycle pending (_pendingReattachDeadlines)
+//      or mid-replug (_reattachHoldSends, the 0.4s detach -> re-arrival
+//      window), and every such pad's arrival reported on this connection;
+//   3. kGamepadsReadySettleSeconds with 1-2 still holding.
+// With no pad at all there's nothing to wait for (the reattach cycles have
+// no targets either): ready after the settle alone.
+// Once YES it is latched for the connection: a controller plugged or
+// unplugged mid-game must not bounce the session to "away" — that would
+// pause the running emulator for nothing.
+
+// Windows needs a moment after the arrival packet: Sunshine creates the
+// ViGEm device, PnP enumerates it, then XInput/SDL hotplug reaches the
+// emulator, which polls its input backend per frame. The reattach cycle
+// budgets 0.4s for the PnP removal alone; Ryujinx checked its controllers
+// 0.25-0.33s after resume in the failing logs. 1.0s covers both with a
+// margin, and is short next to the stream coming up after unlock.
+static const NSTimeInterval kGamepadsReadySettleSeconds = 1.0;
+
+-(NSArray<VoidController*>*) gamepadsReady_requiredPads
+{
+    NSMutableArray<VoidController*>* pads = [NSMutableArray array];
+    if (_oscEnabled && _oscController != nil) {
+        [pads addObject:_oscController];
+    }
+    [pads addObjectsFromArray:_voidControllers.allValues];
+    return pads;
+}
+
+// nil when conditions 1-2 hold; otherwise why not (for the log). *missingPad
+// is set when the only thing missing is an arrival that a resend may fix.
+-(NSString*) gamepadsReady_blockerWithPad:(VoidController* __autoreleasing *)missingPad
+{
+    if (missingPad) *missingPad = nil;
+    if (!_streamConnectionLive) return @"no stream connection";
+    if (sActiveControllerSupport != self) return @"stale instance";
+    NSArray<VoidController*>* pads = [self gamepadsReady_requiredPads];
+    if (pads.count == 0) return nil;
+    if (_reattachHoldSends) return @"reattach replug in progress";
+    if (_pendingReattachDeadlines.count > 0) {
+        NSDate* last = nil;
+        for (NSDate* deadline in _pendingReattachDeadlines) {
+            if (!last || [deadline compare:last] == NSOrderedDescending) last = deadline;
+        }
+        return [NSString stringWithFormat:@"%lu reattach cycle(s) pending, last in %.1fs",
+                (unsigned long)_pendingReattachDeadlines.count, last.timeIntervalSinceNow];
+    }
+    for (VoidController* pad in pads) {
+        BOOL reported;
+        @synchronized(pad) { reported = pad.reportedArrival && pad.arrivalGeneration == _arrivalGeneration; }
+        if (!reported) {
+            if (missingPad) *missingPad = pad;
+            return [NSString stringWithFormat:@"arrival pending (%@ player=%d)",
+                    pad == _oscController ? @"osc" : @"physical", pad.playerIndex];
+        }
+    }
+    return nil;
+}
+
+// Any thread. Coalesced onto one main-queue evaluation.
+-(void) gamepadsReady_setNeedsEvaluation
+{
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gamepadsReady_setNeedsEvaluation]; });
+        return;
+    }
+    if (_gamepadsReady || _gamepadsReadyEvalQueued) return;
+    _gamepadsReadyEvalQueued = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_gamepadsReadyEvalQueued = NO;
+        [self gamepadsReady_evaluate];
+    });
+}
+
+-(void) gamepadsReady_evaluate
+{
+    if (_gamepadsReady) return;   // latched for this connection
+    VoidController* missingPad = nil;
+    NSString* blocker = [self gamepadsReady_blockerWithPad:&missingPad];
+    if (blocker) {
+        if (_gamepadsReadySettling) {
+            _gamepadsReadySettling = NO;
+            _gamepadsReadySettlePads = nil;
+            _gamepadsReadySettleToken++;
+            NSLog(@"[InputDiag] gamepads ready settle cancelled: %@", blocker);
+        }
+        if (![blocker isEqualToString:_gamepadsReadyLastBlocker]) {
+            _gamepadsReadyLastBlocker = blocker;
+            NSLog(@"[InputDiag] gamepads not ready: %@", blocker);
+        }
+        if (missingPad) [self gamepadsReady_retryArrival:missingPad];
+        return;
+    }
+    NSSet<VoidController*>* pads = [NSSet setWithArray:[self gamepadsReady_requiredPads]];
+    if (_gamepadsReadySettling) {
+        if ([pads isEqualToSet:_gamepadsReadySettlePads]) return;   // already counting down for these
+        // A pad arrived (or left) mid-settle: the newcomer gets its own full
+        // settle for PnP too.
+        NSLog(@"[InputDiag] gamepads changed during settle (%lu -> %lu pad(s)) — restarting",
+              (unsigned long)_gamepadsReadySettlePads.count, (unsigned long)pads.count);
+    }
+
+    _gamepadsReadySettling = YES;
+    _gamepadsReadySettlePads = pads;
+    NSUInteger token = ++_gamepadsReadySettleToken;
+    NSUInteger padCount = pads.count;
+    NSLog(@"[InputDiag] gamepads present (%lu pad(s)) — settling %.1fs before ready",
+          (unsigned long)padCount, kGamepadsReadySettleSeconds);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kGamepadsReadySettleSeconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_gamepadsReadySettleToken != token) return;
+        strongSelf->_gamepadsReadySettling = NO;
+        NSSet<VoidController*>* settled = strongSelf->_gamepadsReadySettlePads;
+        strongSelf->_gamepadsReadySettlePads = nil;
+        if ([strongSelf gamepadsReady_blockerWithPad:NULL] ||
+            ![[NSSet setWithArray:[strongSelf gamepadsReady_requiredPads]] isEqualToSet:settled]) {
+            [strongSelf gamepadsReady_evaluate];   // changed under us: wait / settle again
+            return;
+        }
+        NSLog(@"[InputDiag] gamepads ready (%lu pad(s), settled %.1fs)",
+              (unsigned long)[strongSelf gamepadsReady_requiredPads].count, kGamepadsReadySettleSeconds);
+        [strongSelf gamepadsReady_report:YES force:NO];
+    });
+}
+
+// An arrival that didn't go out (send failed, or a cancelled reattach left
+// the pad unannounced) is normally retried by the pad's next updateFinished
+// — but an untouched OSC pad or an idle controller may not produce one for a
+// long time, and the emulator would stay paused. Nudge it: updateFinished
+// sends the arrival first, then the pad's current (idle) state, exactly
+// like a reattach re-arrival does. Not while backgrounded (nothing may reach
+// the host as input then; the foreground return re-evaluates via the next
+// retry tick). Every 0.5s until it sticks or the connection ends.
+-(void) gamepadsReady_retryArrival:(VoidController*)pad
+{
+    // A retry still queued from an older connection doesn't count: this
+    // connection gets its own (the old block then leaves the flag alone).
+    if (_gamepadsReadyRetryQueued && _gamepadsReadyRetryGeneration == _streamConnectionGeneration) return;
+    _gamepadsReadyRetryQueued = YES;
+    _gamepadsReadyRetryGeneration = _streamConnectionGeneration;
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateBackground && !VLHostInputSuspended()) {
+        [self updateFinished:pad];
+    }
+    NSUInteger generation = _streamConnectionGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf->_gamepadsReadyRetryGeneration == generation) {
+            strongSelf->_gamepadsReadyRetryQueued = NO;
+        }
+        [strongSelf gamepadsReady_evaluate];   // idempotent; a no-op once latched or not live
+    });
+}
+
+-(void) gamepadsReady_report:(BOOL)ready force:(BOOL)force
+{
+    if (!force && _gamepadsReady == ready) return;
+    _gamepadsReady = ready;
+    if (ready && sActiveControllerSupport != self) return;   // a stale pair never releases "active"
+    [_delegate controllerSupport:self gamepadsReadyChanged:ready];
 }
 
 // Client-side self-heal for a Sunshine host race after an unclean client exit
@@ -2698,6 +2996,7 @@ static NSInteger sAliveControllerSupportCount = 0;
             // user's existing remedy (disconnect/reconnect) still applies.
             NSLog(@"[InputDiag] zombie window already clear before connect — no reattach cycles");
             _pendingReattachDeadlines = nil;
+            [self gamepadsReady_setNeedsEvaluation];
             return;
         } else if (untilClear <= 0) {
             // Borderline: the model says just-cleared, but the margin is thin
@@ -2717,6 +3016,10 @@ static NSInteger sAliveControllerSupportCount = 0;
         // No heartbeat data (first run after update, defaults wiped) — fall
         // back to blind dense cycles straddling the 10s window.
         _reattachZombieClearTime = 0;
+        // No confidence cancel without a clear time, so all five run: the
+        // host agent's "session active" (gamepad readiness) waits ~26.4s
+        // here (25s + 0.4s re-arrival + 1s settle). Accepted — this only
+        // happens on the first dirty session after an install / wipe.
         [delays addObjectsFromArray:@[@3.0, @6.0, @10.0, @15.0, @25.0]];
     }
     NSLog(@"[InputDiag] reattach schedule %@ (prev session last alive %.1fs ago)",
@@ -2729,6 +3032,7 @@ static NSInteger sAliveControllerSupportCount = 0;
     }
     _pendingReattachDeadlines = deadlines;
     [self scheduleReattachCyclesForPendingDeadlines];
+    [self gamepadsReady_setNeedsEvaluation];   // cancels a settle already running
 }
 
 // (Re)schedules a dispatch block for every not-yet-fired deadline in
@@ -2750,6 +3054,7 @@ static NSInteger sAliveControllerSupportCount = 0;
             }
             [strongSelf->_pendingReattachDeadlines removeObject:deadline];
             [strongSelf performGamepadReattachCycle];
+            [strongSelf gamepadsReady_setNeedsEvaluation];
         });
     }
 }
@@ -2830,10 +3135,13 @@ static NSInteger sAliveControllerSupportCount = 0;
             if (sActiveControllerSupport == strongSelf) {
                 for (VoidController* voidController in reattachTargets) {
                     @synchronized(voidController) {
-                        voidController.reportedArrival = NO;
+                        // Stop the old arrival's battery polling too, or the
+                        // re-arrival would start a second timer beside it.
+                        [strongSelf resetArrivalForController:voidController];
                     }
                 }
             }
+            [strongSelf gamepadsReady_setNeedsEvaluation];   // hold cleared; arrivals now pending
             return;
         }
 
@@ -2843,9 +3151,7 @@ static NSInteger sAliveControllerSupportCount = 0;
         for (VoidController* voidController in reattachTargets) {
             short playerIndex = strongSelf->_multiController ? voidController.playerIndex : 0;
             @synchronized(voidController) {
-                [strongSelf cleanupControllerBattery:voidController];
-                voidController.batteryTimer = nil;
-                voidController.reportedArrival = NO;
+                [strongSelf resetArrivalForController:voidController];
                 BOOL reported = [strongSelf reportControllerArrival:voidController];
                 allArrivalsReported = allArrivalsReported && reported;
                 NSLog(@"[InputDiag] gamepad reattach player=%d arrival=%@ mask=0x%X",
@@ -2879,6 +3185,7 @@ static NSInteger sAliveControllerSupportCount = 0;
             strongSelf->_reattachEpoch++;
             [strongSelf->_pendingReattachDeadlines removeAllObjects];
         }
+        [strongSelf gamepadsReady_setNeedsEvaluation];   // replug done (or remaining cycles cancelled)
     });
 }
 
@@ -2961,6 +3268,8 @@ static NSInteger sAliveControllerSupportCount = 0;
 {
     _reattachEpoch++;
     _pendingReattachDeadlines = nil;  // session over — nothing left to re-arm
+    _streamConnectionGeneration++;    // orphan readiness timers
+    [self connectionTerminated];
     // Whether this instance still owns the connection. Normally yes (pop
     // happens before the next session's init). In the stacked/leaked case a
     // newer instance has already claimed authority — then the zero-sweep
