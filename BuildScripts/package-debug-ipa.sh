@@ -14,6 +14,7 @@ DEST_DIR="/Users/liuwei/Dropbox/Personal/Dev/builds/VoidLink IPA"
 DEST_IPA="$DEST_DIR/Payload.ipa"
 
 cd "$REPO_ROOT"
+HEAD_SHA="$(git rev-parse HEAD)"
 
 xcodebuild \
   -quiet \
@@ -55,6 +56,11 @@ rm -f "$ZIP_PATH" "$IPA_PATH"
 )
 
 cp -f "$IPA_PATH" "$DEST_IPA"
+
+# Tell the Claude Stop hook this commit is already packaged.
+if [[ -d "$REPO_ROOT/.claude" ]]; then
+  echo "$HEAD_SHA" > "$REPO_ROOT/.claude/.last_packaged_sha"
+fi
 
 SIZE="$(du -h "$DEST_IPA" | awk '{print $1}')"
 SHA256="$(shasum -a 256 "$DEST_IPA" | awk '{print $1}')"
