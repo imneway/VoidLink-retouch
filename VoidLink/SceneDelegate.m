@@ -120,6 +120,36 @@ static UIWindow *_externalSceneWindow = nil;
     _sharedStreamVideoRenderView = nil;
 }
 
+// iOS screenshots the app right after it goes to the background and later shows
+// that picture when the app is opened again: during the resume animation and,
+// after the app was killed in the background, as the launch image of a cold
+// start. That picture is usually a stale stream frame, while the app may well
+// open on the host list. Cover the window with the launch screen before the
+// screenshot is taken, and uncover it on the way back.
+static NSInteger const kSnapshotCoverTag = 0x5C0E;
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication] || !self.window) {
+        return;
+    }
+    if ([self.window viewWithTag:kSnapshotCoverTag]) {
+        return;
+    }
+    UIView *cover = [[UINib nibWithNibName:@"Launch Screen" bundle:nil] instantiateWithOwner:nil options:nil].firstObject;
+    if (!cover) {
+        cover = [[UIView alloc] init];
+        cover.backgroundColor = UIColor.blackColor;
+    }
+    cover.tag = kSnapshotCoverTag;
+    cover.frame = self.window.bounds;
+    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.window addSubview:cover];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    [[self.window viewWithTag:kSnapshotCoverTag] removeFromSuperview];
+}
+
 - (void)sceneDidDisconnect:(UIScene *)scene {
     Log(LOG_I, @"SceneDelegate: Scene disconnected: %@, role: %@", scene.title, scene.session.role);
 
